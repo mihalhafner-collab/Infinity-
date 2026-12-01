@@ -9,6 +9,7 @@ import {
   TAX_EXEMPTION_CLAUSE,
   addDaysIso,
   buildLineItemsFromRecords,
+  buildMonatspauschaleLineItems,
   buildPaymentTermsClause,
   buildSammelLineItemsFromRecords,
   computeNextCustomerNumber,
@@ -16,6 +17,7 @@ import {
   computeServicePeriod,
   detectRecipientSalutation,
   ensureHafnerLogoLoaded,
+  extractMonthsForBillingPeriod,
   formatDateDE,
   formatEuro,
   formatQtyTwoDecimals,
@@ -43,8 +45,7 @@ import {
 import {
   InvoiceLineItem,
   InvoiceTypeMode,
-  SammelGroupMode,
-  WorkRecord
+  SammelGroupMode
 } from '../../types/index.ts';
 import {
   AlertTriangle,
@@ -53,6 +54,7 @@ import {
   ArrowUp,
   BookmarkPlus,
   BookOpen,
+  Calendar,
   Check,
   ChevronDown,
   ChevronUp,
@@ -60,7 +62,6 @@ import {
   EyeOff,
   Mail,
   Minus,
-  Pencil,
   Percent,
   Plus,
   RotateCcw,
@@ -87,7 +88,6 @@ export const RechnungModal: React.FC = () => {
     createInvoiceFromRecords,
     updateInvoice,
     updateCustomer,
-    updateWorkRecord,
     setSelectedInvoiceId
   } = useApp();
 
@@ -111,9 +111,9 @@ export const RechnungModal: React.FC = () => {
   const [templateSheetCategory, setTemplateSheetCategory] = useState<TemplateCategory | null>(null);
   const [specialOptionsOpen, setSpecialOptionsOpen] = useState<boolean>(false);
 
-  // Basis-Daten
+  // Basis-Daten & 4 Abrechnungsmodi
   const [invoiceTypeMode, setInvoiceTypeMode] = useState<InvoiceTypeMode>('standard');
-  const [sammelGroupMode, setSammelGroupMode] = useState<SammelGroupMode>('chronological');
+  const [sammelGroupMode, setSammelGroupMode] = useState<SammelGroupMode>('by_service');
   const [hideSubObjectLocations, setHideSubObjectLocations] = useState<boolean>(false);
   const [selectedRecordIds, setSelectedRecordIds] = useState<string[]>([]);
   const [showAllOpenRecords, setShowAllOpenRecords] = useState<boolean>(false);
@@ -121,14 +121,19 @@ export const RechnungModal: React.FC = () => {
     string | null
   >(null);
 
-  // Pauschal-Felder
+  // Individuell einstellbarer Leistungszeitraum (Von / Bis + Freitext)
+  const [periodStartIso, setPeriodStartIso] = useState<string>('');
+  const [periodEndIso, setPeriodEndIso] = useState<string>('');
+  const [customServicePeriod, setCustomServicePeriod] = useState<string>('');
+
+  // Pauschal-Felder (Gesamtpauschale & Monatspauschale)
   const [pauschalAmountStr, setPauschalAmountStr] = useState<string>('');
   const [pauschalDescription, setPauschalDescription] = useState<string>(
     PAUSCHAL_TITLE_PRESETS[0]
   );
   const [pauschalAmountManuallyEdited, setPauschalAmountManuallyEdited] = useState<boolean>(false);
 
-  // Positionen & Rabatt
+  // Positionen & Rabatt (alle Positionen vor der Erstellung frei bearbeitbar)
   const [lineItemOverrides, setLineItemOverrides] = useState<
     Record<string, Partial<InvoiceLineItem>>
   >({});
@@ -166,7 +171,6 @@ export const RechnungModal: React.FC = () => {
   const [invoiceNumberStr, setInvoiceNumberStr] = useState<string>('');
   const [invoiceNumManuallyChanged, setInvoiceNumManuallyChanged] = useState<boolean>(false);
   const [customerNumberStr, setCustomerNumberStr] = useState<string>('');
-  const [customServicePeriod, setCustomServicePeriod] = useState<string>('');
   const [customRecipientName, setCustomRecipientName] = useState<string>('');
   const [customRecipientAddition, setCustomRecipientAddition] = useState<string>('');
   const [customRecipientStreet, setCustomRecipientStreet] = useState<string>('');
@@ -177,15 +181,9 @@ export const RechnungModal: React.FC = () => {
   const [customReferenceText, setCustomReferenceText] = useState<string>('');
   const [selectedMergeInvoiceIds, setSelectedMergeInvoiceIds] = useState<string[]>([]);
 
-  // Inline-Bearbeitung einer Arbeitsaufzeichnung (für fehlenden Satz/Stunden)
-  const [editingWorkId, setEditingWorkId] = useState<string | null>(null);
-  const [editWorkTitle, setEditWorkTitle] = useState<string>('');
-  const [editWorkHoursStr, setEditWorkHoursStr] = useState<string>('');
-  const [editWorkRateStr, setEditWorkRateStr] = useState<string>('');
-  const [editWorkAmountStr, setEditWorkAmountStr] = useState<string>('');
-  const [editWorkAmountManual, setEditWorkAmountManual] = useState<boolean>(false);
-
-  const isPauschalMode = invoiceTypeMode === 'pauschal';
+  const isGesamtpauschale = invoiceTypeMode === 'pauschal';
+  const isMonatspauschale = invoiceTypeMode === 'monatspauschale';
+  const isAnyPauschalMode = isGesamtpauschale || isMonatspauschale;
   const isSammelMode = invoiceTypeMode === 'sammel';
 
   const switchTab = (next: EditorTab) => {
@@ -252,7 +250,6 @@ export const RechnungModal: React.FC = () => {
       setLineItemOverrides({});
       setHiddenBaseItemIds([]);
       setOrderedItemIds([]);
-      setEditingWorkId(null);
     }
   };
 
@@ -265,7 +262,6 @@ export const RechnungModal: React.FC = () => {
       setTemplateSheetCategory(null);
       setSpecialOptionsOpen(false);
       setExpandedItemId(null);
-      setEditingWorkId(null);
 
       // FALL A: Bestehende Rechnung bearbeiten
       if (isEditingExistingInvoice && existingInvoiceToEdit) {
@@ -293,11 +289,17 @@ export const RechnungModal: React.FC = () => {
               ? 'sammel'
               : 'standard');
         setInvoiceTypeMode(resolvedMode);
-        setSammelGroupMode(inv.sammel_group_mode || 'chronological');
+        setSammelGroupMode(
+          inv.sammel_group_mode && inv.sammel_group_mode !== 'chronological'
+            ? inv.sammel_group_mode
+            : 'by_service'
+        );
         setHideSubObjectLocations(
           inv.hide_sub_object_locations ?? Boolean(cust?.hide_sub_object_locations_on_invoice)
         );
         setPaymentChoice(inv.paid_in_cash ? 'cash' : '14');
+        setPeriodStartIso('');
+        setPeriodEndIso('');
         setCustomServicePeriod(inv.service_period || '');
         setCustomSubjectText(inv.subject_text || '');
         setCustomIntroText(
@@ -325,7 +327,7 @@ export const RechnungModal: React.FC = () => {
         setCustomContactPerson(inv.contact_person || ISSUER_CONTACT_PERSON);
         setCustomReferenceText(inv.reference_text || '');
 
-        if (resolvedMode === 'pauschal') {
+        if (resolvedMode === 'pauschal' || resolvedMode === 'monatspauschale') {
           setPauschalAmountStr(
             inv.total_amount.toLocaleString('de-DE', {
               minimumFractionDigits: 2,
@@ -333,7 +335,12 @@ export const RechnungModal: React.FC = () => {
             })
           );
           setPauschalAmountManuallyEdited(true);
-          setPauschalDescription(inv.line_items?.[0]?.description || PAUSCHAL_TITLE_PRESETS[0]);
+          const rawFirstDesc = inv.line_items?.[0]?.description || PAUSCHAL_TITLE_PRESETS[0];
+          const cleanedBase =
+            resolvedMode === 'monatspauschale'
+              ? rawFirstDesc.replace(/\s*–\s*[A-Za-zÄÖÜäöü]+\s+\d{4}$/, '')
+              : rawFirstDesc;
+          setPauschalDescription(cleanedBase);
         } else {
           setPauschalAmountStr('');
           setPauschalAmountManuallyEdited(false);
@@ -443,10 +450,12 @@ export const RechnungModal: React.FC = () => {
           ? 'sammel'
           : 'standard';
       setInvoiceTypeMode(initialMode);
-      setSammelGroupMode('chronological');
+      setSammelGroupMode('by_service');
 
       setPaymentChoice('14');
       setCustomPaymentTermsText('');
+      setPeriodStartIso('');
+      setPeriodEndIso('');
       setCustomServicePeriod('');
       setCustomSubjectText('');
       setCustomClosingText('');
@@ -523,7 +532,7 @@ export const RechnungModal: React.FC = () => {
     ]
   );
 
-  // Prüfen, ob Sub-Aufträge oder mehrere Objekte im Spiel sind (für klare visuelle Hervorhebung)
+  // Prüfen, ob Sub-Aufträge oder mehrere Objekte im Spiel sind
   const subObjectSummary = useMemo(() => {
     const names = new Set<string>();
     let subCount = 0;
@@ -551,7 +560,11 @@ export const RechnungModal: React.FC = () => {
       invoices
         .filter((inv) => {
           if (inv.is_storno || inv.status === 'cancelled') return false;
-          if (isEditingExistingInvoice && existingInvoiceToEdit && inv.id === existingInvoiceToEdit.id)
+          if (
+            isEditingExistingInvoice &&
+            existingInvoiceToEdit &&
+            inv.id === existingInvoiceToEdit.id
+          )
             return false;
           return inv.customer_id === selectedCustomerId;
         })
@@ -597,8 +610,20 @@ export const RechnungModal: React.FC = () => {
   const effectiveCustomerNumber =
     customerNumberStr.trim() || resolveCustomerDefaultNumber(selectedCustomerId);
 
+  // Leistungszeitraum (aus Von-Bis, Freitext oder ausgewählten Arbeiten)
   const autoServicePeriod = computeServicePeriod(allCombinedRecords, issueDate);
-  const effectiveServicePeriod = customServicePeriod.trim() || autoServicePeriod;
+  const computedRangeServicePeriod =
+    periodStartIso && periodEndIso
+      ? periodStartIso === periodEndIso
+        ? formatDateDE(periodStartIso)
+        : `${formatDateDE(periodStartIso)} - ${formatDateDE(periodEndIso)}`
+      : periodStartIso
+        ? `ab ${formatDateDE(periodStartIso)}`
+        : periodEndIso
+          ? `bis ${formatDateDE(periodEndIso)}`
+          : '';
+  const effectiveServicePeriod =
+    customServicePeriod.trim() || computedRangeServicePeriod || autoServicePeriod;
 
   const issueDateFormatted = formatDateDE(issueDate);
   const [curYearNum, curMonthNum] = issueDate.split('-').map((n) => parseInt(n, 10));
@@ -626,7 +651,7 @@ export const RechnungModal: React.FC = () => {
     prevMonthDate.getMonth() + 1
   ).padStart(2, '0')}`;
 
-  // Basis-Positionen aus ausgewählten Arbeiten erzeugen (mit hideSubObjectLocations!)
+  // Basis-Positionen aus ausgewählten Arbeiten erzeugen (Original-Arbeiten bleiben unverändert!)
   const mergedWithoutRecordsItems: InvoiceLineItem[] = [];
   for (const inv of selectedMergedInvoices) {
     const hasLinkedRecs =
@@ -651,27 +676,31 @@ export const RechnungModal: React.FC = () => {
     }
   }
 
-  const normalBaseLineItems = isSammelMode
-    ? buildSammelLineItemsFromRecords(
-        allCombinedRecords,
-        mergedWithoutRecordsItems,
-        sammelGroupMode,
-        {
-          billingCustomerId: selectedCustomerId || undefined,
-          customers,
-          properties,
-          hideSubObjectLocations
-        }
-      )
-    : buildLineItemsFromRecords(allCombinedRecords, mergedWithoutRecordsItems, {
-        billingCustomerId: selectedCustomerId || undefined,
-        customers,
-        properties,
-        hideSubObjectLocations
-      });
+  const singleRecordLineItems = buildLineItemsFromRecords(
+    allCombinedRecords,
+    mergedWithoutRecordsItems,
+    {
+      billingCustomerId: selectedCustomerId || undefined,
+      customers,
+      properties,
+      hideSubObjectLocations
+    }
+  );
+
+  const sammelLineItems = buildSammelLineItemsFromRecords(
+    allCombinedRecords,
+    mergedWithoutRecordsItems,
+    sammelGroupMode,
+    {
+      billingCustomerId: selectedCustomerId || undefined,
+      customers,
+      properties,
+      hideSubObjectLocations
+    }
+  );
 
   const computedSumFromBase =
-    Math.round(normalBaseLineItems.reduce((sum, li) => sum + li.amount, 0) * 100) / 100;
+    Math.round(singleRecordLineItems.reduce((sum, li) => sum + li.amount, 0) * 100) / 100;
 
   const parsedPauschalAmount = pauschalAmountManuallyEdited
     ? parseDecimalInput(pauschalAmountStr)
@@ -679,7 +708,19 @@ export const RechnungModal: React.FC = () => {
       ? computedSumFromBase
       : parseDecimalInput(pauschalAmountStr);
 
-  const pauschalLineItems: InvoiceLineItem[] = [
+  // Monate des gewählten Abrechnungszeitraums für die Monatspauschale ermitteln
+  const billingMonths = useMemo(
+    () =>
+      extractMonthsForBillingPeriod(
+        periodStartIso,
+        periodEndIso,
+        allCombinedRecords,
+        issueDate
+      ),
+    [periodStartIso, periodEndIso, allCombinedRecords, issueDate]
+  );
+
+  const gesamtpauschaleLineItems: InvoiceLineItem[] = [
     {
       id: 'li-pauschal-main',
       description: pauschalDescription.trim() || PAUSCHAL_TITLE_PRESETS[0],
@@ -689,8 +730,25 @@ export const RechnungModal: React.FC = () => {
     }
   ];
 
-  // Wenn bestehende Rechnung bearbeitet wird und gespeicherte line_items enthält, die nicht aus workRecords kommen
-  const baseLineItemsRaw = isPauschalMode ? pauschalLineItems : normalBaseLineItems;
+  const monatspauschaleLineItems: InvoiceLineItem[] = useMemo(
+    () =>
+      buildMonatspauschaleLineItems(
+        parsedPauschalAmount,
+        billingMonths,
+        pauschalDescription.trim() || PAUSCHAL_TITLE_PRESETS[1]
+      ),
+    [parsedPauschalAmount, billingMonths, pauschalDescription]
+  );
+
+  const baseLineItemsRaw: InvoiceLineItem[] =
+    invoiceTypeMode === 'sammel'
+      ? sammelLineItems
+      : invoiceTypeMode === 'pauschal'
+        ? gesamtpauschaleLineItems
+        : invoiceTypeMode === 'monatspauschale'
+          ? monatspauschaleLineItems
+          : singleRecordLineItems;
+
   const visibleBaseItems = baseLineItemsRaw.filter((li) => !hiddenBaseItemIds.includes(li.id));
 
   const combinedEditableItemsRaw: InvoiceLineItem[] = [
@@ -801,7 +859,7 @@ export const RechnungModal: React.FC = () => {
     footerGreetingText: customFooterGreetingText.trim() || undefined,
     invoiceType: invoiceTypeMode,
     sammelGroupMode: isSammelMode ? sammelGroupMode : undefined,
-    isPauschal: isPauschalMode,
+    isPauschal: isAnyPauschalMode,
     lineItems:
       draftLineItems.length > 0
         ? draftLineItems
@@ -826,7 +884,17 @@ export const RechnungModal: React.FC = () => {
   // --- Handler ---
   const handleSwitchInvoiceTypeMode = (nextMode: InvoiceTypeMode) => {
     setInvoiceTypeMode(nextMode);
-    if (nextMode === 'pauschal' && !pauschalAmountManuallyEdited && computedSumFromBase > 0) {
+    if (!isEditingExistingInvoice) {
+      setLineItemOverrides({});
+      setHiddenBaseItemIds([]);
+      setOrderedItemIds([]);
+    }
+
+    if (
+      (nextMode === 'pauschal' || nextMode === 'monatspauschale') &&
+      !pauschalAmountManuallyEdited &&
+      computedSumFromBase > 0
+    ) {
       setPauschalAmountStr(
         computedSumFromBase.toLocaleString('de-DE', {
           minimumFractionDigits: 2,
@@ -834,8 +902,25 @@ export const RechnungModal: React.FC = () => {
         })
       );
     }
+
+    if (
+      nextMode === 'monatspauschale' &&
+      pauschalDescription === PAUSCHAL_TITLE_PRESETS[0]
+    ) {
+      setPauschalDescription(PAUSCHAL_TITLE_PRESETS[1]);
+    } else if (
+      nextMode === 'pauschal' &&
+      pauschalDescription === PAUSCHAL_TITLE_PRESETS[1]
+    ) {
+      setPauschalDescription(PAUSCHAL_TITLE_PRESETS[0]);
+    }
+
     const targetIntroKey =
-      nextMode === 'sammel' ? 'sammel' : nextMode === 'pauschal' ? 'pauschal' : 'standard';
+      nextMode === 'sammel'
+        ? 'sammel'
+        : nextMode === 'pauschal' || nextMode === 'monatspauschale'
+          ? 'pauschal'
+          : 'standard';
     const tpl = INTRO_TEMPLATES.find((t) => t.key === targetIntroKey);
     if (tpl && !isEditingExistingInvoice) {
       setCustomIntroText(replaceIntroSalutation(tpl.text, detectedSalutation.salutationLine));
@@ -844,7 +929,6 @@ export const RechnungModal: React.FC = () => {
 
   const handleToggleHideSubLocations = (nextHidden: boolean) => {
     setHideSubObjectLocations(nextHidden);
-    // Automatisch erzeugte Positions-Overrides leeren, damit die neuen neutralen Texte sofort greifen
     if (!isEditingExistingInvoice) {
       setLineItemOverrides({});
     }
@@ -878,54 +962,45 @@ export const RechnungModal: React.FC = () => {
     );
   };
 
+  const applyPeriodDateRange = (startIso: string, endIso: string) => {
+    setPeriodStartIso(startIso);
+    setPeriodEndIso(endIso);
+    if (startIso && endIso) {
+      setCustomServicePeriod(
+        startIso === endIso
+          ? formatDateDE(startIso)
+          : `${formatDateDE(startIso)} - ${formatDateDE(endIso)}`
+      );
+      const matched = openRecordsForCustomer
+        .filter((w) => w.work_date >= startIso && w.work_date <= endIso)
+        .map((w) => w.id);
+      if (matched.length > 0) {
+        setSelectedRecordIds(matched);
+      }
+    }
+  };
+
   const selectRecordsByMonth = (monthPrefix: string, monthLabel: string) => {
+    const [yStr, mStr] = monthPrefix.split('-');
+    const y = parseInt(yStr, 10);
+    const m = parseInt(mStr, 10);
+    const lastDay = y && m ? new Date(y, m, 0).getDate() : 30;
+    const startIso = `${monthPrefix}-01`;
+    const endIso = `${monthPrefix}-${String(lastDay).padStart(2, '0')}`;
+    setPeriodStartIso(startIso);
+    setPeriodEndIso(endIso);
+    setCustomServicePeriod(monthLabel);
+
     const matched = openRecordsForCustomer
       .filter((w) => w.work_date.startsWith(monthPrefix))
       .map((w) => w.id);
-    setSelectedRecordIds(matched);
-    if (monthLabel) setCustomServicePeriod(monthLabel);
-  };
-
-  // Inline WorkRecord Edit
-  const openInlineWorkEdit = (rec: WorkRecord) => {
-    if (editingWorkId === rec.id) {
-      setEditingWorkId(null);
-      return;
+    if (matched.length > 0) {
+      setSelectedRecordIds(matched);
     }
-    const hasRate = typeof rec.hourly_rate === 'number' && Number.isFinite(rec.hourly_rate);
-    const computedAmt = hasRate
-      ? Math.round((rec.hours || 0) * (rec.hourly_rate as number) * 100) / 100
-      : rec.accounting_amount || 0;
-    setEditingWorkId(rec.id);
-    setEditWorkTitle(rec.title);
-    setEditWorkHoursStr(String(rec.hours || 0).replace('.', ','));
-    setEditWorkRateStr(hasRate ? String(rec.hourly_rate).replace('.', ',') : '');
-    setEditWorkAmountStr(
-      computedAmt > 0 ? computedAmt.toFixed(2).replace('.', ',') : ''
-    );
-    setEditWorkAmountManual(!hasRate);
-  };
-
-  const saveInlineWorkEdit = (rec: WorkRecord) => {
-    const nextHours = parseDecimalInput(editWorkHoursStr);
-    const nextRate = editWorkRateStr.trim() ? parseDecimalInput(editWorkRateStr) : null;
-    const nextAmount = editWorkAmountManual
-      ? parseDecimalInput(editWorkAmountStr)
-      : nextRate !== null
-        ? Math.round(nextHours * nextRate * 100) / 100
-        : parseDecimalInput(editWorkAmountStr);
-    updateWorkRecord(rec.id, {
-      title: editWorkTitle.trim() || rec.title,
-      hours: nextHours,
-      hourly_rate: nextRate,
-      accounting_amount: nextAmount
-    });
-    setEditingWorkId(null);
   };
 
   // Positionen-Editor-Hilfsfunktionen
-  const ensureOrderedIds = (): string[] =>
-    orderedEditableItems.map((it) => it.id);
+  const ensureOrderedIds = (): string[] => orderedEditableItems.map((it) => it.id);
 
   const updateEditableItem = (id: string, patch: Partial<InvoiceLineItem>) => {
     if (customFreeItems.some((it) => it.id === id)) {
@@ -1082,7 +1157,7 @@ export const RechnungModal: React.FC = () => {
   const canIssue =
     Boolean(selectedCustomerId) &&
     draftLineItems.length > 0 &&
-    (isPauschalMode ? parsedPauschalAmount > 0 || customFreeItems.length > 0 : true);
+    (isAnyPauschalMode ? parsedPauschalAmount > 0 || customFreeItems.length > 0 : true);
 
   const handleCreateOrSaveInvoice = (openSendAfter = false) => {
     if (!selectedCustomerId || !canIssue) return;
@@ -1118,7 +1193,7 @@ export const RechnungModal: React.FC = () => {
         invoice_type: invoiceTypeMode,
         sammel_group_mode: isSammelMode ? sammelGroupMode : undefined,
         hide_sub_object_locations: hideSubObjectLocations || undefined,
-        is_pauschal: isPauschalMode,
+        is_pauschal: isAnyPauschalMode,
         line_items: draftLineItems,
         total_amount: totalAmount
       });
@@ -1149,7 +1224,7 @@ export const RechnungModal: React.FC = () => {
       invoiceType: invoiceTypeMode,
       sammelGroupMode: isSammelMode ? sammelGroupMode : undefined,
       hideSubObjectLocations,
-      isPauschal: isPauschalMode,
+      isPauschal: isAnyPauschalMode,
       replaceInvoiceIds: selectedMergeInvoiceIds,
       paidInCash: isPaidInCash,
       recipientName: effectiveRecipientName,
@@ -1184,10 +1259,12 @@ export const RechnungModal: React.FC = () => {
   const headerTitle = isEditingExistingInvoice
     ? 'Rechnung bearbeiten'
     : isSammelMode
-      ? 'Sammelrechnung'
-      : isPauschalMode
-        ? 'Pauschalrechnung'
-        : 'Neue Rechnung';
+      ? 'Sammelabrechnung'
+      : isMonatspauschale
+        ? 'Monatspauschale'
+        : isGesamtpauschale
+          ? 'Gesamtpauschale'
+          : 'Einzelabrechnung';
 
   const salutationOptions = detectedSalutation.lastName
     ? [
@@ -1217,6 +1294,11 @@ export const RechnungModal: React.FC = () => {
         { key: 'firma', label: 'Damen & Herren', line: detectedSalutation.companyLine },
         { key: 'du', label: 'Guten Tag', line: detectedSalutation.duLine }
       ];
+
+  const monthlySharePreview =
+    billingMonths.length > 0
+      ? Math.round((parsedPauschalAmount / billingMonths.length) * 100) / 100
+      : parsedPauschalAmount;
 
   return (
     <div className="absolute inset-0 z-50 bg-black/45 backdrop-blur-2xs flex flex-col justify-end animate-fade-in">
@@ -1249,7 +1331,7 @@ export const RechnungModal: React.FC = () => {
             {(
               [
                 { id: 'basis', label: '1. Basis' },
-                { id: 'inhalt', label: `2. Inhalt (${draftLineItems.length})` },
+                { id: 'inhalt', label: `2. Positionen (${draftLineItems.length})` },
                 { id: 'beleg', label: '3. Beleg' }
               ] as const
             ).map((tab) => {
@@ -1298,15 +1380,34 @@ export const RechnungModal: React.FC = () => {
                 )}
               </div>
 
-              {/* Rechnungsart */}
+              {/* 4 ABRECHNUNGSMODI */}
               <div className="space-y-2">
-                <label className="text-xs font-semibold text-slate-800 block">Rechnungsart</label>
-                <div className="grid grid-cols-3 gap-1.5">
+                <label className="text-xs font-semibold text-slate-800 block">
+                  Abrechnungsmodus
+                </label>
+                <div className="grid grid-cols-2 gap-1.5">
                   {(
                     [
-                      { id: 'standard', label: 'Einzel' },
-                      { id: 'sammel', label: 'Sammel' },
-                      { id: 'pauschal', label: 'Pauschal' }
+                      {
+                        id: 'standard',
+                        label: 'Einzelabrechnung',
+                        sub: 'Jede Arbeit als Position'
+                      },
+                      {
+                        id: 'sammel',
+                        label: 'Sammelabrechnung',
+                        sub: 'Tätigkeit, Monat od. Objekt'
+                      },
+                      {
+                        id: 'pauschal',
+                        label: 'Gesamtpauschale',
+                        sub: '1 Position für alle Arbeiten'
+                      },
+                      {
+                        id: 'monatspauschale',
+                        label: 'Monatspauschale',
+                        sub: 'Auf Monate verteilt'
+                      }
                     ] as const
                   ).map((m) => {
                     const active = invoiceTypeMode === m.id;
@@ -1315,145 +1416,224 @@ export const RechnungModal: React.FC = () => {
                         key={m.id}
                         type="button"
                         onClick={() => handleSwitchInvoiceTypeMode(m.id)}
-                        className={`min-h-[44px] rounded-xl border text-xs font-semibold transition-colors ${
+                        className={`min-h-[52px] px-3 py-2 rounded-xl border text-left transition-colors ${
                           active
                             ? 'bg-indigo-50 border-[#3138A0] text-[#3138A0]'
                             : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
                         }`}
                       >
-                        {m.label}
+                        <span className="font-bold text-xs block leading-tight">{m.label}</span>
+                        <span className="text-[10.5px] text-slate-500 block mt-0.5 truncate">
+                          {m.sub}
+                        </span>
                       </button>
                     );
                   })}
                 </div>
 
-                {/* Sammelrechnung: Bündelung + Zeitraum */}
+                {/* Sammelabrechnung: Zusammenfassung nach Tätigkeit, Monat oder Objekt */}
                 {isSammelMode && (
-                  <div className="pt-2 space-y-3 border-t border-slate-100">
-                    <div className="space-y-1.5">
-                      <span className="text-[11px] font-semibold text-slate-600 block">
-                        Darstellung der Positionen
-                      </span>
-                      <div className="grid grid-cols-3 gap-1.5">
-                        {(
-                          [
-                            { id: 'chronological', label: 'Mit Datum', disabled: false },
-                            { id: 'by_service', label: 'Nach Tätigkeit', disabled: false },
-                            {
-                              id: 'by_object',
-                              label: 'Nach Objekt',
-                              disabled: hideSubObjectLocations
-                            }
-                          ] as const
-                        ).map((g) => {
-                          const active = sammelGroupMode === g.id;
-                          return (
-                            <button
-                              key={g.id}
-                              type="button"
-                              disabled={g.disabled}
-                              onClick={() => setSammelGroupMode(g.id)}
-                              className={`min-h-[40px] px-2 rounded-xl border text-[11px] font-semibold transition-colors ${
-                                g.disabled
-                                  ? 'bg-slate-50 border-slate-100 text-slate-300 cursor-not-allowed'
-                                  : active
-                                    ? 'bg-[#3138A0] border-[#3138A0] text-white'
-                                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                              }`}
-                            >
-                              {g.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <span className="text-[11px] font-semibold text-slate-600 block">
-                        Zeitraum schnell wählen
-                      </span>
-                      <div className="grid grid-cols-4 gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedRecordIds(openRecordsForCustomer.map((w) => w.id));
-                            setCustomServicePeriod('');
-                          }}
-                          className="min-h-[38px] px-1.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
-                        >
-                          Alle
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => selectRecordsByMonth(currentMonthPrefix, currentMonthLabel)}
-                          className="min-h-[38px] px-1.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 truncate"
-                        >
-                          {monthNames[(curMonthNum || 1) - 1]?.slice(0, 3)}.
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => selectRecordsByMonth(prevMonthPrefix, prevMonthLabel)}
-                          className="min-h-[38px] px-1.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 truncate"
-                        >
-                          Vormonat
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setShowAllOpenRecords((p) => !p)}
-                          className={`min-h-[38px] px-1.5 rounded-xl border text-[11px] font-semibold transition-colors ${
-                            showAllOpenRecords
-                              ? 'bg-indigo-50 border-[#3138A0] text-[#3138A0]'
-                              : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                          }`}
-                        >
-                          Alle Kd.
-                        </button>
-                      </div>
+                  <div className="pt-2 space-y-1.5 border-t border-slate-100">
+                    <span className="text-[11px] font-semibold text-slate-600 block">
+                      Arbeitsaufzeichnungen zusammenfassen nach:
+                    </span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'by_service', label: 'Tätigkeit', disabled: false },
+                          { id: 'by_month', label: 'Monat', disabled: false },
+                          {
+                            id: 'by_object',
+                            label: 'Objekt',
+                            disabled: hideSubObjectLocations
+                          }
+                        ] as const
+                      ).map((g) => {
+                        const active = sammelGroupMode === g.id;
+                        return (
+                          <button
+                            key={g.id}
+                            type="button"
+                            disabled={g.disabled}
+                            onClick={() => {
+                              setSammelGroupMode(g.id);
+                              if (!isEditingExistingInvoice) {
+                                setLineItemOverrides({});
+                                setHiddenBaseItemIds([]);
+                                setOrderedItemIds([]);
+                              }
+                            }}
+                            className={`min-h-[42px] px-2 rounded-xl border text-xs font-semibold transition-colors ${
+                              g.disabled
+                                ? 'bg-slate-50 border-slate-100 text-slate-300 cursor-not-allowed'
+                                : active
+                                  ? 'bg-[#3138A0] border-[#3138A0] text-white'
+                                  : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            {g.label}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
 
-                {/* Pauschal-Eingabe */}
-                {isPauschalMode && (
+                {/* Gesamtpauschale & Monatspauschale Eingabe */}
+                {isAnyPauschalMode && (
                   <div className="pt-2 space-y-2.5 border-t border-slate-100">
-                    <div>
-                      <label className="text-[11px] font-semibold text-slate-700 block mb-1">
-                        Pauschalbetrag (EUR)
-                      </label>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        value={
-                          pauschalAmountManuallyEdited
-                            ? pauschalAmountStr
-                            : computedSumFromBase > 0
-                              ? computedSumFromBase.toFixed(2).replace('.', ',')
-                              : pauschalAmountStr
-                        }
-                        onChange={(e) => {
-                          setPauschalAmountManuallyEdited(true);
-                          setPauschalAmountStr(e.target.value);
-                        }}
-                        placeholder="z.B. 350,00"
-                        className="w-full h-11 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-[#3138A0] outline-hidden text-sm font-bold text-slate-900 tabular-nums"
-                      />
+                    <div className="grid grid-cols-12 gap-2">
+                      <div className="col-span-5">
+                        <label className="text-[11px] font-semibold text-slate-700 block mb-1">
+                          Gesamtbetrag (€)
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={
+                            pauschalAmountManuallyEdited
+                              ? pauschalAmountStr
+                              : computedSumFromBase > 0
+                                ? computedSumFromBase.toFixed(2).replace('.', ',')
+                                : pauschalAmountStr
+                          }
+                          onChange={(e) => {
+                            setPauschalAmountManuallyEdited(true);
+                            setPauschalAmountStr(e.target.value);
+                            if (!isEditingExistingInvoice) {
+                              setLineItemOverrides({});
+                            }
+                          }}
+                          placeholder="z.B. 600,00"
+                          className="w-full h-11 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-[#3138A0] outline-hidden text-sm font-bold text-slate-900 tabular-nums"
+                        />
+                      </div>
+                      <div className="col-span-7">
+                        <label className="text-[11px] font-semibold text-slate-700 block mb-1">
+                          Bezeichnung der Pauschale
+                        </label>
+                        <input
+                          type="text"
+                          value={pauschalDescription}
+                          onChange={(e) => {
+                            setPauschalDescription(e.target.value);
+                            if (!isEditingExistingInvoice) {
+                              setLineItemOverrides({});
+                            }
+                          }}
+                          className="w-full h-11 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-[#3138A0] outline-hidden text-xs text-slate-900"
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label className="text-[11px] font-semibold text-slate-700 block mb-1">
-                        Pauschal-Bezeichnung
-                      </label>
-                      <input
-                        type="text"
-                        value={pauschalDescription}
-                        onChange={(e) => setPauschalDescription(e.target.value)}
-                        className="w-full h-11 px-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-[#3138A0] outline-hidden text-xs text-slate-900"
-                      />
-                    </div>
+
+                    {isMonatspauschale && (
+                      <div className="px-3 py-2 bg-indigo-50/60 border border-indigo-100 rounded-xl flex items-center justify-between gap-2 text-[11px]">
+                        <span className="text-slate-700 truncate">
+                          Verteilung ({billingMonths.length}{' '}
+                          {billingMonths.length === 1 ? 'Monat' : 'Monate'}):{' '}
+                          <span className="font-semibold">
+                            {billingMonths.map((m) => m.label.slice(0, 3)).join(', ')}
+                          </span>
+                        </span>
+                        <span className="font-bold text-[#3138A0] shrink-0 tabular-nums">
+                          je {formatEuro(monthlySharePreview)}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
 
-              {/* NEU: NEUTRALE HAUPTOBJEKT-OPTION (OHNE EINSATZORT / SUB-OBJEKT) */}
+              {/* INDIVIDUELL EINSTELLBARER LEISTUNGSZEITRAUM */}
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                    <Calendar size={14} className="text-[#3138A0]" />
+                    <span>Leistungszeitraum</span>
+                  </span>
+                  <span className="text-[11px] font-semibold text-[#3138A0] truncate tabular-nums">
+                    {effectiveServicePeriod}
+                  </span>
+                </div>
+
+                {/* Schnellwahl */}
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPeriodStartIso('');
+                      setPeriodEndIso('');
+                      setCustomServicePeriod('');
+                      setSelectedRecordIds(openRecordsForCustomer.map((w) => w.id));
+                    }}
+                    className={`min-h-[36px] px-2 rounded-xl border text-[11px] font-semibold transition-colors ${
+                      !periodStartIso && !periodEndIso && !customServicePeriod.trim()
+                        ? 'bg-indigo-50 border-[#3138A0] text-[#3138A0]'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Aus Arbeiten
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => selectRecordsByMonth(currentMonthPrefix, currentMonthLabel)}
+                    className={`min-h-[36px] px-2 rounded-xl border text-[11px] font-semibold truncate transition-colors ${
+                      customServicePeriod === currentMonthLabel
+                        ? 'bg-indigo-50 border-[#3138A0] text-[#3138A0]'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {currentMonthLabel}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => selectRecordsByMonth(prevMonthPrefix, prevMonthLabel)}
+                    className={`min-h-[36px] px-2 rounded-xl border text-[11px] font-semibold truncate transition-colors ${
+                      customServicePeriod === prevMonthLabel
+                        ? 'bg-indigo-50 border-[#3138A0] text-[#3138A0]'
+                        : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {prevMonthLabel}
+                  </button>
+                </div>
+
+                {/* Individuell Von – Bis & Freitext */}
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[10.5px] font-semibold text-slate-500 block mb-0.5">
+                      Von Datum
+                    </label>
+                    <input
+                      type="date"
+                      value={periodStartIso}
+                      onChange={(e) => applyPeriodDateRange(e.target.value, periodEndIso)}
+                      className="w-full h-10 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10.5px] font-semibold text-slate-500 block mb-0.5">
+                      Bis Datum
+                    </label>
+                    <input
+                      type="date"
+                      value={periodEndIso}
+                      onChange={(e) => applyPeriodDateRange(periodStartIso, e.target.value)}
+                      className="w-full h-10 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-900"
+                    />
+                  </div>
+                </div>
+
+                <input
+                  type="text"
+                  value={customServicePeriod}
+                  onChange={(e) => setCustomServicePeriod(e.target.value)}
+                  placeholder={`Individueller Text (Standard: ${autoServicePeriod})`}
+                  className="w-full h-10 px-3 bg-white border border-slate-200 rounded-xl focus:border-[#3138A0] outline-hidden text-xs text-slate-900"
+                />
+              </div>
+
+              {/* NEUTRALE HAUPTOBJEKT-OPTION (OHNE EINSATZORT / SUB-OBJEKT) */}
               <div
                 className={`p-3.5 rounded-2xl border transition-colors ${
                   hideSubObjectLocations
@@ -1508,12 +1688,12 @@ export const RechnungModal: React.FC = () => {
                 )}
               </div>
 
-              {/* OFFENE ARBEITSAUFZEICHNUNGEN */}
+              {/* OFFENE ARBEITSAUFZEICHNUNGEN (Ursprüngliche Aufzeichnungen bleiben unverändert!) */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <span className="text-xs font-semibold text-slate-800">
-                      Offene Arbeiten ({selectedRecords.length}/{openRecordsForCustomer.length})
+                      Verknüpfte Arbeiten ({selectedRecords.length}/{openRecordsForCustomer.length})
                     </span>
                     {selectedHoursSum > 0 && (
                       <span className="text-[11px] text-slate-500 ml-1.5 tabular-nums">
@@ -1521,33 +1701,46 @@ export const RechnungModal: React.FC = () => {
                       </span>
                     )}
                   </div>
-                  {openRecordsForCustomer.length > 0 && (
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() =>
-                        setSelectedRecordIds(
-                          selectedRecordIds.length === openRecordsForCustomer.length
-                            ? []
-                            : openRecordsForCustomer.map((w) => w.id)
-                        )
-                      }
-                      className="min-h-[36px] px-2 text-[11px] font-semibold text-[#3138A0] hover:underline"
+                      onClick={() => setShowAllOpenRecords((p) => !p)}
+                      className={`min-h-[34px] px-2 rounded-lg border text-[11px] font-semibold transition-colors ${
+                        showAllOpenRecords
+                          ? 'bg-indigo-50 border-[#3138A0] text-[#3138A0]'
+                          : 'bg-slate-50 border-slate-200 text-slate-600'
+                      }`}
                     >
-                      {selectedRecordIds.length === openRecordsForCustomer.length
-                        ? 'Keine wählen'
-                        : 'Alle wählen'}
+                      {showAllOpenRecords ? 'Nur Kunde' : 'Alle Kunden'}
                     </button>
-                  )}
+                    {openRecordsForCustomer.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedRecordIds(
+                            selectedRecordIds.length === openRecordsForCustomer.length
+                              ? []
+                              : openRecordsForCustomer.map((w) => w.id)
+                          )
+                        }
+                        className="min-h-[34px] px-2 text-[11px] font-semibold text-[#3138A0] hover:underline"
+                      >
+                        {selectedRecordIds.length === openRecordsForCustomer.length
+                          ? 'Keine'
+                          : 'Alle'}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {openRecordsForCustomer.length === 0 ? (
-                  <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl text-center space-y-2">
+                  <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl text-center space-y-1.5">
                     <p className="text-xs text-slate-500">
                       Keine offenen Arbeitsaufzeichnungen für diesen Kunden.
                     </p>
                     <p className="text-[11px] text-slate-500">
-                      Du kannst direkt im Tab <span className="font-semibold">2. Inhalt</span> freie
-                      Positionen einfügen oder eine Pauschalrechnung erstellen.
+                      Im Schritt <span className="font-semibold">2. Positionen</span> kannst du
+                      Rechnungspositionen jederzeit frei eingeben oder anpassen.
                     </p>
                   </div>
                 ) : (
@@ -1571,123 +1764,40 @@ export const RechnungModal: React.FC = () => {
                         origCust && prop && prop.name !== origCust.name
                           ? `${origCust.name} – ${prop.name}`
                           : prop?.name || origCust?.name || '';
-                      const isEditingThis = editingWorkId === rec.id;
 
                       return (
-                        <div key={rec.id} className={checked ? 'bg-indigo-50/30' : 'bg-white'}>
-                          <div className="flex items-center gap-2.5 px-3 py-2.5 min-h-[56px]">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleRecord(rec.id)}
-                              className="w-5 h-5 accent-[#3138A0] rounded-sm cursor-pointer shrink-0"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => toggleRecord(rec.id)}
-                              className="flex-1 min-w-0 text-left"
-                            >
-                              <p className="font-semibold text-slate-900 truncate">{rec.title}</p>
-                              <p className="text-[11px] text-slate-500 truncate tabular-nums">
-                                {formatDateDE(rec.work_date)} · {formatQtyTwoDecimals(rec.hours)}{' '}
-                                Std · {formatEuro(recAmount)}
+                        <label
+                          key={rec.id}
+                          className={`flex items-center gap-2.5 px-3 py-2.5 min-h-[54px] cursor-pointer transition-colors ${
+                            checked ? 'bg-indigo-50/30' : 'bg-white hover:bg-slate-50'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleRecord(rec.id)}
+                            className="w-5 h-5 accent-[#3138A0] rounded-sm cursor-pointer shrink-0"
+                          />
+                          <div className="flex-1 min-w-0">
+                            <p className="font-semibold text-slate-900 truncate">{rec.title}</p>
+                            <p className="text-[11px] text-slate-500 truncate tabular-nums">
+                              {formatDateDE(rec.work_date)} · {formatQtyTwoDecimals(rec.hours)} Std
+                              · {formatEuro(recAmount)}
+                            </p>
+                            {originLabel && (
+                              <p
+                                className={`text-[10.5px] truncate mt-0.5 ${
+                                  hideSubObjectLocations
+                                    ? 'text-slate-400 line-through'
+                                    : 'text-[#3138A0]'
+                                }`}
+                              >
+                                Ort: {originLabel}
+                                {hideSubObjectLocations ? ' (ausgeblendet)' : ''}
                               </p>
-                              {originLabel && (
-                                <p
-                                  className={`text-[10.5px] truncate mt-0.5 ${
-                                    hideSubObjectLocations
-                                      ? 'text-slate-400 line-through'
-                                      : 'text-[#3138A0]'
-                                  }`}
-                                >
-                                  Ort: {originLabel}
-                                  {hideSubObjectLocations ? ' (ausgeblendet)' : ''}
-                                </p>
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => openInlineWorkEdit(rec)}
-                              aria-label="Arbeit bearbeiten"
-                              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-400 hover:text-[#3138A0] hover:bg-slate-100 shrink-0"
-                            >
-                              <Pencil size={15} />
-                            </button>
+                            )}
                           </div>
-
-                          {isEditingThis && (
-                            <div className="px-3 pb-3 pt-2 border-t border-slate-100 bg-slate-50 space-y-2">
-                              <input
-                                type="text"
-                                value={editWorkTitle}
-                                onChange={(e) => setEditWorkTitle(e.target.value)}
-                                placeholder="Tätigkeit"
-                                className="w-full h-10 px-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-900"
-                              />
-                              <div className="grid grid-cols-3 gap-2">
-                                <div>
-                                  <label className="text-[10px] text-slate-500 block mb-0.5">
-                                    Stunden
-                                  </label>
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    value={editWorkHoursStr}
-                                    onChange={(e) => setEditWorkHoursStr(e.target.value)}
-                                    className="w-full h-10 px-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold tabular-nums"
-                                  />
-                                </div>
-                                <div>
-                                  <label className="text-[10px] text-slate-500 block mb-0.5">
-                                    €/Std
-                                  </label>
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    value={editWorkRateStr}
-                                    onChange={(e) => {
-                                      setEditWorkRateStr(e.target.value);
-                                      setEditWorkAmountManual(false);
-                                    }}
-                                    placeholder="45,00"
-                                    className="w-full h-10 px-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold tabular-nums"
-                                  />
-                                </div>
-                                <div>
-                                  <label className="text-[10px] text-slate-500 block mb-0.5">
-                                    Gesamt €
-                                  </label>
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    value={editWorkAmountStr}
-                                    onChange={(e) => {
-                                      setEditWorkAmountStr(e.target.value);
-                                      setEditWorkAmountManual(true);
-                                    }}
-                                    className="w-full h-10 px-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold tabular-nums"
-                                  />
-                                </div>
-                              </div>
-                              <div className="flex justify-end gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => setEditingWorkId(null)}
-                                  className="h-9 px-3 rounded-xl bg-white border border-slate-200 text-slate-600 font-semibold text-[11px]"
-                                >
-                                  Abbrechen
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => saveInlineWorkEdit(rec)}
-                                  className="h-9 px-3 rounded-xl bg-[#3138A0] text-white font-semibold text-[11px]"
-                                >
-                                  Übernehmen
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
+                        </label>
                       );
                     })}
                   </div>
@@ -1696,15 +1806,20 @@ export const RechnungModal: React.FC = () => {
             </>
           )}
 
-          {/* ======================== TAB 2: INHALT ======================== */}
+          {/* ======================== TAB 2: POSITIONEN & TEXTE ======================== */}
           {activeTab === 'inhalt' && (
             <>
-              {/* POSITIONEN (Plancraft Karten-Stack) */}
+              {/* POSITIONEN (Frei bearbeitbar vor Erstellung, Original-Arbeiten bleiben unangetastet) */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-slate-900">
-                    Positionen ({orderedEditableItems.length})
-                  </span>
+                  <div>
+                    <span className="text-xs font-bold text-slate-900">
+                      Rechnungspositionen ({orderedEditableItems.length})
+                    </span>
+                    <span className="text-[11px] text-slate-500 block">
+                      Antippen zum freien Bearbeiten · Original-Arbeiten bleiben unverändert
+                    </span>
+                  </div>
                   {hasManualLineItemEdits && !isEditingExistingInvoice && (
                     <button
                       type="button"
@@ -1713,10 +1828,10 @@ export const RechnungModal: React.FC = () => {
                         setHiddenBaseItemIds([]);
                         setOrderedItemIds([]);
                       }}
-                      className="text-[11px] font-semibold text-[#3138A0] flex items-center gap-1 hover:underline"
+                      className="text-[11px] font-semibold text-[#3138A0] flex items-center gap-1 hover:underline shrink-0"
                     >
                       <RotateCcw size={11} />
-                      <span>Aus Arbeiten neu laden</span>
+                      <span>Zurücksetzen</span>
                     </button>
                   )}
                 </div>
@@ -1766,7 +1881,7 @@ export const RechnungModal: React.FC = () => {
                             <div className="px-3 pb-3 pt-2.5 bg-slate-50 border-t border-slate-100 space-y-2.5">
                               <div>
                                 <label className="text-[10.5px] font-semibold text-slate-600 block mb-1">
-                                  Leistungsbeschreibung
+                                  Positionsbeschreibung
                                 </label>
                                 <textarea
                                   rows={2}
@@ -1800,9 +1915,9 @@ export const RechnungModal: React.FC = () => {
                                     onChange={(e) => updateItemCalc(item, 'unit', e.target.value)}
                                     className="w-full h-10 px-1.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900"
                                   >
-                                    {!UNIT_OPTIONS.includes(calc.unit as (typeof UNIT_OPTIONS)[number]) && (
-                                      <option value={calc.unit}>{calc.unit}</option>
-                                    )}
+                                    {!UNIT_OPTIONS.includes(
+                                      calc.unit as (typeof UNIT_OPTIONS)[number]
+                                    ) && <option value={calc.unit}>{calc.unit}</option>}
                                     {UNIT_OPTIONS.map((u) => (
                                       <option key={u} value={u}>
                                         {u}
@@ -2045,7 +2160,7 @@ export const RechnungModal: React.FC = () => {
                     placeholder={
                       isSammelMode
                         ? `Sammelrechnung Nr. ${effectiveInvoiceNumber}`
-                        : isPauschalMode
+                        : isAnyPauschalMode
                           ? `Pauschalrechnung Nr. ${effectiveInvoiceNumber}`
                           : `Rechnungs Nr. ${effectiveInvoiceNumber}`
                     }
@@ -2304,37 +2419,6 @@ export const RechnungModal: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Leistungszeitraum */}
-                    <div className="space-y-1.5">
-                      <label className="text-[11px] font-semibold text-slate-700 block">
-                        Leistungszeitraum
-                      </label>
-                      <input
-                        type="text"
-                        value={customServicePeriod}
-                        onChange={(e) => setCustomServicePeriod(e.target.value)}
-                        placeholder={autoServicePeriod}
-                        className="w-full h-10 px-3 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900"
-                      />
-                      <div className="flex flex-wrap gap-1.5">
-                        {[
-                          { label: 'Aus Arbeiten', val: '' },
-                          { label: issueDateFormatted, val: issueDateFormatted },
-                          { label: currentMonthLabel, val: currentMonthLabel },
-                          { label: prevMonthLabel, val: prevMonthLabel }
-                        ].map((c) => (
-                          <button
-                            key={c.label}
-                            type="button"
-                            onClick={() => setCustomServicePeriod(c.val)}
-                            className="h-7 px-2 rounded-lg bg-slate-100 hover:bg-indigo-50 text-[10.5px] font-semibold text-slate-700"
-                          >
-                            {c.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
                     {/* Abweichende Empfängeradresse */}
                     <div className="pt-2 border-t border-slate-100 space-y-2">
                       <span className="text-[11px] font-bold text-slate-800 block">
@@ -2537,7 +2621,7 @@ export const RechnungModal: React.FC = () => {
               onClick={() => switchTab('inhalt')}
               className="min-h-[44px] px-4 rounded-xl bg-[#3138A0] hover:bg-[#272d82] text-white font-semibold text-xs flex items-center gap-1.5 shrink-0 active:scale-[0.98] transition-all"
             >
-              <span>Weiter zu Inhalt</span>
+              <span>Positionen prüfen</span>
               <ArrowRight size={15} />
             </button>
           )}

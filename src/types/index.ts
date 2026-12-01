@@ -142,8 +142,8 @@ export interface InvoiceLineItem {
   amount: number;
 }
 
-export type InvoiceTypeMode = 'standard' | 'sammel' | 'pauschal';
-export type SammelGroupMode = 'chronological' | 'by_service' | 'by_object';
+export type InvoiceTypeMode = 'standard' | 'sammel' | 'pauschal' | 'monatspauschale';
+export type SammelGroupMode = 'by_service' | 'by_month' | 'by_object' | 'chronological';
 
 export interface Invoice {
   id: string;

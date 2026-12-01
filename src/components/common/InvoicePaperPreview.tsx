@@ -118,7 +118,9 @@ export const InvoicePaperPreview: React.FC<InvoicePaperPreviewProps> = ({
               ? `Stornorechnung Nr. ${displayInvNo}`
               : data.invoiceType === 'sammel'
                 ? `Sammelrechnung Nr. ${displayInvNo}`
-                : data.isPauschal || data.invoiceType === 'pauschal'
+                : data.isPauschal ||
+                    data.invoiceType === 'pauschal' ||
+                    data.invoiceType === 'monatspauschale'
                   ? `Pauschalrechnung Nr. ${displayInvNo}`
                   : `Rechnungs Nr. ${displayInvNo}`)}
         </h3>

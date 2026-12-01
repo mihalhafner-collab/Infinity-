@@ -674,7 +674,7 @@ export function buildPersonalizedIntroText(
   const body =
     invoiceType === 'sammel'
       ? DEFAULT_SAMMEL_INTRO_BODY
-      : isPauschal || invoiceType === 'pauschal'
+      : isPauschal || invoiceType === 'pauschal' || invoiceType === 'monatspauschale'
         ? DEFAULT_PAUSCHAL_INTRO_BODY
         : DEFAULT_INVOICE_INTRO_BODY;
   return `${salutationLine}\n${body}`;
@@ -1108,6 +1108,113 @@ export function buildSammelLineItemsFromRecords(
         }
       }
     }
+  } else if (effectiveGroupMode === 'by_month') {
+    const monthNamesDE = [
+      'Januar',
+      'Februar',
+      'März',
+      'April',
+      'Mai',
+      'Juni',
+      'Juli',
+      'August',
+      'September',
+      'Oktober',
+      'November',
+      'Dezember'
+    ];
+    const monthGroups = new Map<
+      string,
+      {
+        monthKey: string;
+        monthLabel: string;
+        titles: Set<string>;
+        objects: Set<string>;
+        count: number;
+        hours: number;
+        amount: number;
+        rates: Set<number>;
+      }
+    >();
+
+    for (const rec of sortedRecords) {
+      const ym = (rec.work_date || '').slice(0, 7);
+      const [yStr, mStr] = ym.split('-');
+      const mIdx = parseInt(mStr, 10) - 1;
+      const monthLabel =
+        yStr && mIdx >= 0 && mIdx < 12 ? `${monthNamesDE[mIdx]} ${yStr}` : ym || 'Zeitraum';
+      const hasHourlyRate = typeof rec.hourly_rate === 'number' && Number.isFinite(rec.hourly_rate);
+      const workAmount = hasHourlyRate
+        ? Math.round((rec.hours || 0) * (rec.hourly_rate as number) * 100) / 100
+        : rec.accounting_amount || 0;
+      const objLabel = getObjectLabel(rec);
+
+      const existing = monthGroups.get(ym);
+      if (existing) {
+        existing.count += 1;
+        existing.hours = Math.round((existing.hours + (rec.hours || 0)) * 100) / 100;
+        existing.amount = Math.round((existing.amount + workAmount) * 100) / 100;
+        if (rec.title.trim()) existing.titles.add(rec.title.trim());
+        if (objLabel) existing.objects.add(objLabel);
+        if (hasHourlyRate) existing.rates.add(rec.hourly_rate as number);
+      } else {
+        const titles = new Set<string>();
+        if (rec.title.trim()) titles.add(rec.title.trim());
+        const objects = new Set<string>();
+        if (objLabel) objects.add(objLabel);
+        const rates = new Set<number>();
+        if (hasHourlyRate) rates.add(rec.hourly_rate as number);
+        monthGroups.set(ym, {
+          monthKey: ym,
+          monthLabel,
+          titles,
+          objects,
+          count: 1,
+          hours: rec.hours || 0,
+          amount: workAmount,
+          rates
+        });
+      }
+    }
+
+    let mIdxCounter = 0;
+    for (const mg of monthGroups.values()) {
+      mIdxCounter++;
+      const titleList = Array.from(mg.titles).join(', ');
+      const objInfo = mg.objects.size > 0 ? ` [${Array.from(mg.objects).join(', ')}]` : '';
+      const countInfo = mg.count > 1 ? ` (${mg.count} Einsätze)` : '';
+      const singleRate = mg.rates.size === 1 ? Array.from(mg.rates)[0] : null;
+      items.push({
+        id: `li-sammel-mon-${mg.monthKey || mIdxCounter}`,
+        description: `${mg.monthLabel}: ${titleList || 'Leistungen'}${countInfo}${objInfo}`,
+        quantity_label: `${formatQtyTwoDecimals(mg.hours)} Std`,
+        unit_price_label: singleRate !== null ? formatEuro(singleRate) : 'lt. Aufstellung',
+        amount: mg.amount
+      });
+    }
+
+    for (const rec of sortedRecords) {
+      if (rec.materials && rec.materials.length > 0) {
+        const objLabel = getObjectLabel(rec);
+        for (const mat of rec.materials) {
+          const hasMatTotal = typeof mat.total === 'number' && Number.isFinite(mat.total);
+          const hasMatPrice =
+            typeof mat.price_per_unit === 'number' && Number.isFinite(mat.price_per_unit);
+          const matTotal = hasMatTotal
+            ? (mat.total as number)
+            : hasMatPrice
+              ? Math.round((mat.quantity || 0) * (mat.price_per_unit as number) * 100) / 100
+              : 0;
+          items.push({
+            id: `li-mat-${rec.id}-${mat.material_id}`,
+            description: `Material${objLabel ? ` (${objLabel})` : ''}: ${mat.name} (${formatDateDE(rec.work_date)})`,
+            quantity_label: `${formatQtyTwoDecimals(mat.quantity)} ${mat.unit}`,
+            unit_price_label: hasMatPrice ? formatEuro(mat.price_per_unit as number) : 'inkl.',
+            amount: matTotal
+          });
+        }
+      }
+    }
   } else {
     // by_object: Gruppiert nach Objekt / Sub-Kunde
     const objGroups = new Map<
@@ -1192,6 +1299,116 @@ export function buildSammelLineItemsFromRecords(
   }
 
   return items;
+}
+
+const MONTH_NAMES_DE = [
+  'Januar',
+  'Februar',
+  'März',
+  'April',
+  'Mai',
+  'Juni',
+  'Juli',
+  'August',
+  'September',
+  'Oktober',
+  'November',
+  'Dezember'
+];
+
+export function extractMonthsForBillingPeriod(
+  periodStartIso: string,
+  periodEndIso: string,
+  records: WorkRecord[],
+  fallbackIssueDateIso: string
+): Array<{ key: string; label: string }> {
+  let startYm = periodStartIso.trim().slice(0, 7);
+  let endYm = periodEndIso.trim().slice(0, 7);
+
+  if (!/^\d{4}-\d{2}$/.test(startYm) || !/^\d{4}-\d{2}$/.test(endYm)) {
+    const recDates = records
+      .map((r) => (r.work_date || '').trim())
+      .filter((d) => /^\d{4}-\d{2}/.test(d))
+      .sort();
+    if (recDates.length > 0) {
+      if (!/^\d{4}-\d{2}$/.test(startYm)) startYm = recDates[0].slice(0, 7);
+      if (!/^\d{4}-\d{2}$/.test(endYm)) endYm = recDates[recDates.length - 1].slice(0, 7);
+    }
+  }
+
+  const fallbackYm =
+    /^\d{4}-\d{2}/.test(fallbackIssueDateIso)
+      ? fallbackIssueDateIso.slice(0, 7)
+      : getTodayLocalIso().slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(startYm)) startYm = fallbackYm;
+  if (!/^\d{4}-\d{2}$/.test(endYm)) endYm = startYm;
+
+  if (startYm > endYm) {
+    const tmp = startYm;
+    startYm = endYm;
+    endYm = tmp;
+  }
+
+  const [startY, startM] = startYm.split('-').map((n) => parseInt(n, 10));
+  const [endY, endM] = endYm.split('-').map((n) => parseInt(n, 10));
+
+  const result: Array<{ key: string; label: string }> = [];
+  let curY = startY;
+  let curM = startM;
+  let guard = 0;
+
+  while ((curY < endY || (curY === endY && curM <= endM)) && guard < 36) {
+    guard++;
+    const key = `${curY}-${String(curM).padStart(2, '0')}`;
+    const label = `${MONTH_NAMES_DE[curM - 1] || ''} ${curY}`.trim();
+    result.push({ key, label });
+    curM++;
+    if (curM > 12) {
+      curM = 1;
+      curY++;
+    }
+  }
+
+  if (result.length === 0) {
+    const [fy, fm] = fallbackYm.split('-').map((n) => parseInt(n, 10));
+    result.push({
+      key: fallbackYm,
+      label: `${MONTH_NAMES_DE[(fm || 1) - 1]} ${fy}`
+    });
+  }
+
+  return result;
+}
+
+export function buildMonatspauschaleLineItems(
+  totalAmount: number,
+  months: Array<{ key: string; label: string }>,
+  baseDescription = 'Monatspauschale Grünraumpflege & Objektbetreuung'
+): InvoiceLineItem[] {
+  const safeMonths =
+    months.length > 0 ? months : [{ key: 'm-1', label: 'Abrechnungsmonat' }];
+  const count = safeMonths.length;
+  const safeTotal = typeof totalAmount === 'number' && Number.isFinite(totalAmount) ? totalAmount : 0;
+  const baseShare = count > 0 ? Math.floor((safeTotal / count) * 100) / 100 : 0;
+  let allocated = 0;
+
+  const cleanBase = baseDescription.trim() || 'Monatspauschale';
+
+  return safeMonths.map((m, idx) => {
+    const isLast = idx === count - 1;
+    const share = isLast
+      ? Math.round((safeTotal - allocated) * 100) / 100
+      : baseShare;
+    allocated = Math.round((allocated + share) * 100) / 100;
+
+    return {
+      id: `li-monatspauschale-${m.key}`,
+      description: `${cleanBase} – ${m.label}`,
+      quantity_label: '1,00 Psch',
+      unit_price_label: formatEuro(share),
+      amount: share
+    };
+  });
 }
 
 export function resolveInvoiceDisplayData(
@@ -1487,7 +1704,9 @@ function generateInvoicePdf(
       ? `Stornorechnung Nr. ${data.invoiceNumber}`
       : data.invoiceType === 'sammel'
         ? `Sammelrechnung Nr. ${data.invoiceNumber}`
-        : data.isPauschal || data.invoiceType === 'pauschal'
+        : data.isPauschal ||
+            data.invoiceType === 'pauschal' ||
+            data.invoiceType === 'monatspauschale'
           ? `Pauschalrechnung Nr. ${data.invoiceNumber}`
           : `Rechnungs Nr. ${data.invoiceNumber}`);
   doc.text(resolvedSubject, contentLeftX, y);

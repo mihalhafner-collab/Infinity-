@@ -2462,9 +2462,11 @@ export const AppProvider: React.FC<{
       tax_note_text: options?.taxNoteText !== undefined ? options.taxNoteText : undefined,
       footer_greeting_text: options?.footerGreetingText?.trim() || undefined,
       invoice_type: invoiceType,
-      sammel_group_mode: invoiceType === 'sammel' ? options?.sammelGroupMode || 'chronological' : undefined,
+      sammel_group_mode: invoiceType === 'sammel' ? options?.sammelGroupMode || 'by_service' : undefined,
       hide_sub_object_locations: hideSubObjectLocations || undefined,
-      is_pauschal: Boolean(options?.isPauschal || invoiceType === 'pauschal'),
+      is_pauschal: Boolean(
+        options?.isPauschal || invoiceType === 'pauschal' || invoiceType === 'monatspauschale'
+      ),
       merged_invoice_ids: replaceIds.length > 0 ? replaceIds : undefined,
       line_items: lineItems,
       issue_date: issueDate,
