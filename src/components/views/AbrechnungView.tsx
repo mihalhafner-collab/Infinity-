@@ -205,6 +205,11 @@ export const AbrechnungView: React.FC = () => {
   const selectedInvoice = invoices.find((i) => i.id === selectedInvoiceId);
 
   const openEditInvoiceModal = (inv: Invoice) => {
+    if (!inv.is_storno) {
+      setSelectedInvoiceId(inv.id);
+      setActiveModal('RECHNUNG_VOLL_BEARBEITEN');
+      return;
+    }
     const resolved = resolveInvoiceDisplayData(inv, customers, workRecords);
     setEditingInvoice(inv);
     setEditInvNumber(inv.invoice_number);
@@ -425,7 +430,7 @@ export const AbrechnungView: React.FC = () => {
                 className="w-full h-10 px-3 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-[#3138A0] font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors"
               >
                 <Pencil size={13} />
-                <span>Im Rechnungs-Baukasten bearbeiten (Textbausteine & Positionen)</span>
+                <span>Rechnung bearbeiten</span>
               </button>
             )}
           </div>

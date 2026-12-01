@@ -223,6 +223,7 @@ interface AppContextType {
       footerGreetingText?: string;
       invoiceType?: InvoiceTypeMode;
       sammelGroupMode?: SammelGroupMode;
+      hideSubObjectLocations?: boolean;
       isPauschal?: boolean;
       replaceInvoiceIds?: string[];
       paidInCash?: boolean;
@@ -1608,6 +1609,7 @@ export const AppProvider: React.FC<{
       electronic_invoice_consent_date: cust.electronic_invoice_consent ? (cust.electronic_invoice_consent_date || todayIso) : null,
       default_billing_customer_id: cust.default_billing_customer_id || null,
       billing_mode: cust.billing_mode || 'standard',
+      hide_sub_object_locations_on_invoice: Boolean(cust.hide_sub_object_locations_on_invoice),
       garden_area: cust.garden_area || null,
       created_at: cust.created_at || new Date().toISOString(),
       updated_at: cust.updated_at || new Date().toISOString()
@@ -2304,6 +2306,7 @@ export const AppProvider: React.FC<{
       footerGreetingText?: string;
       invoiceType?: InvoiceTypeMode;
       sammelGroupMode?: SammelGroupMode;
+      hideSubObjectLocations?: boolean;
       isPauschal?: boolean;
       replaceInvoiceIds?: string[];
       paidInCash?: boolean;
@@ -2349,6 +2352,9 @@ export const AppProvider: React.FC<{
           ? 'sammel'
           : 'standard');
 
+    const hideSubObjectLocations =
+      options?.hideSubObjectLocations ?? Boolean(cust?.hide_sub_object_locations_on_invoice);
+
     const lineItems =
       options?.customLineItems && options.customLineItems.length > 0
         ? options.customLineItems
@@ -2360,13 +2366,15 @@ export const AppProvider: React.FC<{
               {
                 billingCustomerId: effectiveCustomerId,
                 customers,
-                properties
+                properties,
+                hideSubObjectLocations
               }
             )
           : buildLineItemsFromRecords(selectedRecords, options?.extraItems || [], {
               billingCustomerId: effectiveCustomerId,
               customers,
-              properties
+              properties,
+              hideSubObjectLocations
             });
     const total = Math.round(lineItems.reduce((sum, item) => sum + item.amount, 0) * 100) / 100;
 
@@ -2455,6 +2463,7 @@ export const AppProvider: React.FC<{
       footer_greeting_text: options?.footerGreetingText?.trim() || undefined,
       invoice_type: invoiceType,
       sammel_group_mode: invoiceType === 'sammel' ? options?.sammelGroupMode || 'chronological' : undefined,
+      hide_sub_object_locations: hideSubObjectLocations || undefined,
       is_pauschal: Boolean(options?.isPauschal || invoiceType === 'pauschal'),
       merged_invoice_ids: replaceIds.length > 0 ? replaceIds : undefined,
       line_items: lineItems,

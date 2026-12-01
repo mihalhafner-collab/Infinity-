@@ -879,6 +879,7 @@ export function buildLineItemsFromRecords(
     billingCustomerId?: string;
     customers?: Customer[];
     properties?: CustomerProperty[];
+    hideSubObjectLocations?: boolean;
   }
 ): InvoiceLineItem[] {
   const items: InvoiceLineItem[] = [];
@@ -893,7 +894,9 @@ export function buildLineItemsFromRecords(
 
     let itemDescription = rec.title;
     const isSubRecord =
-      !!context?.billingCustomerId && rec.customer_id !== context.billingCustomerId;
+      !context?.hideSubObjectLocations &&
+      !!context?.billingCustomerId &&
+      rec.customer_id !== context.billingCustomerId;
     if (isSubRecord) {
       const origCust = context?.customers?.find((c) => c.id === rec.customer_id);
       const prop = rec.property_id
@@ -951,12 +954,18 @@ export function buildSammelLineItemsFromRecords(
     billingCustomerId?: string;
     customers?: Customer[];
     properties?: CustomerProperty[];
+    hideSubObjectLocations?: boolean;
   }
 ): InvoiceLineItem[] {
   const sortedRecords = [...records].sort((a, b) => a.work_date.localeCompare(b.work_date));
   const items: InvoiceLineItem[] = [];
+  const hideLocations = Boolean(context?.hideSubObjectLocations);
+  // Wenn Einsatzorte ausgeblendet sind, darf "by_object" keine Sub-Objekte verraten → sauber nach Tätigkeit bündeln
+  const effectiveGroupMode: SammelGroupMode =
+    hideLocations && groupMode === 'by_object' ? 'by_service' : groupMode;
 
   const getObjectLabel = (rec: WorkRecord): string => {
+    if (hideLocations) return '';
     const isSubRecord =
       !!context?.billingCustomerId && rec.customer_id !== context.billingCustomerId;
     const origCust = isSubRecord
@@ -973,7 +982,7 @@ export function buildSammelLineItemsFromRecords(
     return '';
   };
 
-  if (groupMode === 'chronological') {
+  if (effectiveGroupMode === 'chronological') {
     for (const rec of sortedRecords) {
       const hasHourlyRate = typeof rec.hourly_rate === 'number' && Number.isFinite(rec.hourly_rate);
       const workAmount = hasHourlyRate
@@ -1013,7 +1022,7 @@ export function buildSammelLineItemsFromRecords(
         }
       }
     }
-  } else if (groupMode === 'by_service') {
+  } else if (effectiveGroupMode === 'by_service') {
     const groups = new Map<
       string,
       {
@@ -1218,11 +1227,16 @@ export function resolveInvoiceDisplayData(
             boundRecords,
             [],
             invoice.sammel_group_mode || 'chronological',
-            { billingCustomerId: invoice.customer_id, customers }
+            {
+              billingCustomerId: invoice.customer_id,
+              customers,
+              hideSubObjectLocations: Boolean(invoice.hide_sub_object_locations)
+            }
           )
         : buildLineItemsFromRecords(boundRecords, [], {
             billingCustomerId: invoice.customer_id,
-            customers
+            customers,
+            hideSubObjectLocations: Boolean(invoice.hide_sub_object_locations)
           });
     lineItems = built.map((item) =>
       invoice.is_storno ? { ...item, amount: -Math.abs(item.amount) } : item

@@ -53,6 +53,7 @@ export const KundeModal: React.FC = () => {
   const [electronicConsent, setElectronicConsent] = useState(false);
   const [hasDivergentBilling, setHasDivergentBilling] = useState(false);
   const [billingCustomerId, setBillingCustomerId] = useState('');
+  const [hideSubObjectLocations, setHideSubObjectLocations] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const selectableBillingCustomers = customers.filter(
@@ -81,6 +82,7 @@ export const KundeModal: React.FC = () => {
         !!existingCustomer.default_billing_customer_id;
       setHasDivergentBilling(isDiv);
       setBillingCustomerId(existingCustomer.default_billing_customer_id || '');
+      setHideSubObjectLocations(!!existingCustomer.hide_sub_object_locations_on_invoice);
     } else if (isCreating) {
       setCustomerNumber(computeNextCustomerNumber(customers));
       setName('');
@@ -95,6 +97,7 @@ export const KundeModal: React.FC = () => {
       setElectronicConsent(false);
       setHasDivergentBilling(false);
       setBillingCustomerId('');
+      setHideSubObjectLocations(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeModal, selectedCustomerId, isCreating, isEditing]);
@@ -155,7 +158,8 @@ export const KundeModal: React.FC = () => {
       billing_mode: (effectiveBillingId ? 'divergent_recipient' : 'standard') as
         | 'standard'
         | 'divergent_recipient',
-      default_billing_customer_id: effectiveBillingId
+      default_billing_customer_id: effectiveBillingId,
+      hide_sub_object_locations_on_invoice: hideSubObjectLocations
     };
 
     if (isEditing && existingCustomer) {
@@ -424,6 +428,29 @@ export const KundeModal: React.FC = () => {
               </div>
             )}
           </div>
+
+          {/* Sub-Aufträge neutral auf Hauptkunde / Hauptobjekt */}
+          {!hasDivergentBilling && (
+            <label className="p-3 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between gap-2 cursor-pointer">
+              <div className="flex items-center gap-2 min-w-0">
+                <Receipt size={16} className="text-[#3138A0] shrink-0" />
+                <div className="min-w-0">
+                  <span className="font-semibold text-slate-800 block text-xs">
+                    Sub-Aufträge ohne Einsatzort abrechnen
+                  </span>
+                  <span className="text-[10px] text-slate-500 block">
+                    Übernimmt offene Arbeiten von Objekten/Sub-Kunden neutral direkt auf diesen Hauptkunden
+                  </span>
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={hideSubObjectLocations}
+                onChange={(e) => setHideSubObjectLocations(e.target.checked)}
+                className="w-5 h-5 accent-[#3138A0] rounded-sm cursor-pointer shrink-0"
+              />
+            </label>
+          )}
 
           {/* E-Rechnung Zustimmung */}
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-between">

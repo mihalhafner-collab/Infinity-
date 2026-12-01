@@ -39,6 +39,7 @@ export interface Customer {
   electronic_invoice_consent_date: string | null;
   default_billing_customer_id: string | null;
   billing_mode?: 'standard' | 'divergent_recipient';
+  hide_sub_object_locations_on_invoice?: boolean;
   garden_area?: number | null; // Fläche in m², kein Geldbetrag (DATA-02)
   custom_fields?: Record<string, string | number | boolean | null>;
   created_at?: string;
@@ -165,6 +166,7 @@ export interface Invoice {
   footer_greeting_text?: string;
   invoice_type?: InvoiceTypeMode;
   sammel_group_mode?: SammelGroupMode;
+  hide_sub_object_locations?: boolean;
   is_pauschal?: boolean;
   merged_invoice_ids?: string[];
   line_items?: InvoiceLineItem[];

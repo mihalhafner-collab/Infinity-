@@ -30,6 +30,7 @@ export const InvoicePaperPreview: React.FC<InvoicePaperPreviewProps> = ({
   data,
   isDraft = false
 }) => {
+  const [logoFailed, setLogoFailed] = React.useState(false);
   const cityLine = [data.recipientZip.trim(), data.recipientCity.trim()].filter(Boolean).join(' ');
   const displayInvNo = data.invoiceNumber?.trim() || (isDraft ? 'RE-Entwurf' : '');
   const recipientSalutationLine = detectRecipientSalutation(data.recipientName).salutationLine;
@@ -41,13 +42,25 @@ export const InvoicePaperPreview: React.FC<InvoicePaperPreviewProps> = ({
       <span className="absolute left-0 top-[51%] w-2.5 h-[2px] bg-neutral-800" />
       <span className="absolute left-0 top-[72%] w-1.5 h-[1.5px] bg-neutral-700" />
 
-      {/* Oberer Bereich: Logo rechts oben */}
+      {/* Oberer Bereich: Logo rechts oben (mit typografischem Fallback) */}
       <div className="flex justify-end">
-        <img
-          src={HAFNER_LOGO_URL}
-          alt="Hafner Grünraum Handwerk"
-          className="w-24 h-24 object-contain"
-        />
+        {!logoFailed ? (
+          <img
+            src={HAFNER_LOGO_URL}
+            alt="Hafner Grünraum Handwerk"
+            onError={() => setLogoFailed(true)}
+            className="w-24 h-24 object-contain"
+          />
+        ) : (
+          <div className="text-right py-2">
+            <p className="text-[11px] font-bold tracking-tight text-neutral-900">
+              {ISSUER_NAME}
+            </p>
+            <p className="text-[8.5px] font-medium text-[#2C7738]">
+              Grünraum Handwerk
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Adressfenster links + Rechnungs-Metadaten rechts */}
