@@ -4,6 +4,8 @@ import type {
   CustomerProperty,
   Invoice,
   InvoiceLineItem,
+  InvoiceTypeMode,
+  SammelGroupMode,
   WorkRecord
 } from '../types/index.ts';
 
@@ -97,10 +99,10 @@ if (typeof window !== 'undefined') {
   void ensureHafnerLogoLoaded();
 }
 
-const DEFAULT_INVOICE_INTRO_BODY =
+export const DEFAULT_INVOICE_INTRO_BODY =
   'vielen Dank für Ihren Auftrag und das damit verbundene Vertrauen!\nHiermit stelle ich Ihnen die folgenden Leistungen in Rechnung:';
 
-const DEFAULT_PAUSCHAL_INTRO_BODY =
+export const DEFAULT_PAUSCHAL_INTRO_BODY =
   'vielen Dank für Ihren Auftrag und das damit verbundene Vertrauen!\nVereinbarungsgemäß stelle ich Ihnen für die durchgeführten Arbeiten folgende Pauschale in Rechnung:';
 
 export const DEFAULT_INVOICE_INTRO_TEXT = `Sehr geehrte Damen und Herren,\n${DEFAULT_INVOICE_INTRO_BODY}`;
@@ -659,13 +661,22 @@ export function sanitizeIntroTextSalutation(
   return trimmed;
 }
 
+export const DEFAULT_SAMMEL_INTRO_BODY =
+  'vielen Dank für die gute Zusammenarbeit und das damit verbundene Vertrauen!\nHiermit erhalten Sie die Sammelrechnung für die im Leistungszeitraum durchgeführten Arbeiten:';
+
 export function buildPersonalizedIntroText(
   recipientName: string,
   isPauschal = false,
-  context?: SalutationContext | null
+  context?: SalutationContext | null,
+  invoiceType?: InvoiceTypeMode
 ): string {
   const { salutationLine } = detectRecipientSalutation(recipientName, context);
-  const body = isPauschal ? DEFAULT_PAUSCHAL_INTRO_BODY : DEFAULT_INVOICE_INTRO_BODY;
+  const body =
+    invoiceType === 'sammel'
+      ? DEFAULT_SAMMEL_INTRO_BODY
+      : isPauschal || invoiceType === 'pauschal'
+        ? DEFAULT_PAUSCHAL_INTRO_BODY
+        : DEFAULT_INVOICE_INTRO_BODY;
   return `${salutationLine}\n${body}`;
 }
 
@@ -677,7 +688,9 @@ export interface ResolvedInvoiceData {
   dueDateFormatted: string;
   customerNumber: string;
   contactPerson: string;
+  referenceText?: string;
   recipientName: string;
+  recipientAddition?: string;
   recipientStreet: string;
   recipientZip: string;
   recipientCity: string;
@@ -686,6 +699,10 @@ export interface ResolvedInvoiceData {
   subjectText?: string;
   introText?: string;
   closingText?: string;
+  taxNoteText?: string;
+  footerGreetingText?: string;
+  invoiceType?: InvoiceTypeMode;
+  sammelGroupMode?: SammelGroupMode;
   isPauschal?: boolean;
   lineItems: InvoiceLineItem[];
   totalAmount: number;
@@ -926,6 +943,248 @@ export function buildLineItemsFromRecords(
   return items;
 }
 
+export function buildSammelLineItemsFromRecords(
+  records: WorkRecord[],
+  extraItems: InvoiceLineItem[] = [],
+  groupMode: SammelGroupMode = 'chronological',
+  context?: {
+    billingCustomerId?: string;
+    customers?: Customer[];
+    properties?: CustomerProperty[];
+  }
+): InvoiceLineItem[] {
+  const sortedRecords = [...records].sort((a, b) => a.work_date.localeCompare(b.work_date));
+  const items: InvoiceLineItem[] = [];
+
+  const getObjectLabel = (rec: WorkRecord): string => {
+    const isSubRecord =
+      !!context?.billingCustomerId && rec.customer_id !== context.billingCustomerId;
+    const origCust = isSubRecord
+      ? context?.customers?.find((c) => c.id === rec.customer_id)
+      : undefined;
+    const prop = rec.property_id
+      ? context?.properties?.find((p) => p.id === rec.property_id)
+      : undefined;
+    if (origCust && prop && prop.name !== origCust.name) {
+      return `${origCust.name} – ${prop.name}`;
+    }
+    if (prop) return prop.name;
+    if (origCust) return origCust.name;
+    return '';
+  };
+
+  if (groupMode === 'chronological') {
+    for (const rec of sortedRecords) {
+      const hasHourlyRate = typeof rec.hourly_rate === 'number' && Number.isFinite(rec.hourly_rate);
+      const workAmount = hasHourlyRate
+        ? Math.round((rec.hours || 0) * (rec.hourly_rate as number) * 100) / 100
+        : rec.accounting_amount || 0;
+      const objLabel = getObjectLabel(rec);
+      const dateStr = formatDateDE(rec.work_date);
+      const desc = objLabel
+        ? `${dateStr} · ${rec.title} (${objLabel})`
+        : `${dateStr} · ${rec.title}`;
+
+      items.push({
+        id: `li-${rec.id}`,
+        description: desc,
+        quantity_label: `${formatQtyTwoDecimals(rec.hours)} Std`,
+        unit_price_label: hasHourlyRate ? formatEuro(rec.hourly_rate as number) : 'Pauschal',
+        amount: workAmount
+      });
+
+      if (rec.materials && rec.materials.length > 0) {
+        for (const mat of rec.materials) {
+          const hasMatTotal = typeof mat.total === 'number' && Number.isFinite(mat.total);
+          const hasMatPrice =
+            typeof mat.price_per_unit === 'number' && Number.isFinite(mat.price_per_unit);
+          const matTotal = hasMatTotal
+            ? (mat.total as number)
+            : hasMatPrice
+              ? Math.round((mat.quantity || 0) * (mat.price_per_unit as number) * 100) / 100
+              : 0;
+          items.push({
+            id: `li-mat-${rec.id}-${mat.material_id}`,
+            description: `${dateStr} · Material: ${mat.name}`,
+            quantity_label: `${formatQtyTwoDecimals(mat.quantity)} ${mat.unit}`,
+            unit_price_label: hasMatPrice ? formatEuro(mat.price_per_unit as number) : 'inkl.',
+            amount: matTotal
+          });
+        }
+      }
+    }
+  } else if (groupMode === 'by_service') {
+    const groups = new Map<
+      string,
+      {
+        title: string;
+        rate: number | null;
+        hours: number;
+        amount: number;
+        dates: string[];
+        objects: Set<string>;
+        firstId: string;
+      }
+    >();
+
+    for (const rec of sortedRecords) {
+      const hasHourlyRate = typeof rec.hourly_rate === 'number' && Number.isFinite(rec.hourly_rate);
+      const rate = hasHourlyRate ? (rec.hourly_rate as number) : null;
+      const key = `${rec.title.trim().toLowerCase()}__${rate ?? 'pauschal'}`;
+      const workAmount = hasHourlyRate
+        ? Math.round((rec.hours || 0) * (rate as number) * 100) / 100
+        : rec.accounting_amount || 0;
+      const shortDate = formatDateDE(rec.work_date).slice(0, 6); // DD.MM.
+      const objLabel = getObjectLabel(rec);
+
+      const existing = groups.get(key);
+      if (existing) {
+        existing.hours = Math.round((existing.hours + (rec.hours || 0)) * 100) / 100;
+        existing.amount = Math.round((existing.amount + workAmount) * 100) / 100;
+        if (!existing.dates.includes(shortDate)) existing.dates.push(shortDate);
+        if (objLabel) existing.objects.add(objLabel);
+      } else {
+        const objSet = new Set<string>();
+        if (objLabel) objSet.add(objLabel);
+        groups.set(key, {
+          title: rec.title.trim(),
+          rate,
+          hours: rec.hours || 0,
+          amount: workAmount,
+          dates: [shortDate],
+          objects: objSet,
+          firstId: rec.id
+        });
+      }
+    }
+
+    let gIdx = 0;
+    for (const g of groups.values()) {
+      gIdx++;
+      const datesInfo =
+        g.dates.length > 1
+          ? ` (${g.dates.length} Einsätze: ${g.dates.join(', ')})`
+          : g.dates.length === 1
+            ? ` (Einsatz am ${g.dates[0]})`
+            : '';
+      const objInfo = g.objects.size > 0 ? ` [${Array.from(g.objects).join(', ')}]` : '';
+      items.push({
+        id: `li-sammel-srv-${g.firstId}-${gIdx}`,
+        description: `${g.title}${datesInfo}${objInfo}`,
+        quantity_label: `${formatQtyTwoDecimals(g.hours)} Std`,
+        unit_price_label: g.rate !== null ? formatEuro(g.rate) : 'Pauschal',
+        amount: g.amount
+      });
+    }
+
+    // Material aus allen Einsätzen anhängen
+    for (const rec of sortedRecords) {
+      if (rec.materials && rec.materials.length > 0) {
+        for (const mat of rec.materials) {
+          const hasMatTotal = typeof mat.total === 'number' && Number.isFinite(mat.total);
+          const hasMatPrice =
+            typeof mat.price_per_unit === 'number' && Number.isFinite(mat.price_per_unit);
+          const matTotal = hasMatTotal
+            ? (mat.total as number)
+            : hasMatPrice
+              ? Math.round((mat.quantity || 0) * (mat.price_per_unit as number) * 100) / 100
+              : 0;
+          items.push({
+            id: `li-mat-${rec.id}-${mat.material_id}`,
+            description: `Material: ${mat.name} (${formatDateDE(rec.work_date)})`,
+            quantity_label: `${formatQtyTwoDecimals(mat.quantity)} ${mat.unit}`,
+            unit_price_label: hasMatPrice ? formatEuro(mat.price_per_unit as number) : 'inkl.',
+            amount: matTotal
+          });
+        }
+      }
+    }
+  } else {
+    // by_object: Gruppiert nach Objekt / Sub-Kunde
+    const objGroups = new Map<
+      string,
+      {
+        label: string;
+        records: WorkRecord[];
+        hours: number;
+        amount: number;
+        rates: Set<number>;
+      }
+    >();
+
+    for (const rec of sortedRecords) {
+      const objLabel = getObjectLabel(rec) || 'Hauptobjekt';
+      const hasHourlyRate = typeof rec.hourly_rate === 'number' && Number.isFinite(rec.hourly_rate);
+      const workAmount = hasHourlyRate
+        ? Math.round((rec.hours || 0) * (rec.hourly_rate as number) * 100) / 100
+        : rec.accounting_amount || 0;
+
+      const existing = objGroups.get(objLabel);
+      if (existing) {
+        existing.records.push(rec);
+        existing.hours = Math.round((existing.hours + (rec.hours || 0)) * 100) / 100;
+        existing.amount = Math.round((existing.amount + workAmount) * 100) / 100;
+        if (hasHourlyRate) existing.rates.add(rec.hourly_rate as number);
+      } else {
+        const rateSet = new Set<number>();
+        if (hasHourlyRate) rateSet.add(rec.hourly_rate as number);
+        objGroups.set(objLabel, {
+          label: objLabel,
+          records: [rec],
+          hours: rec.hours || 0,
+          amount: workAmount,
+          rates: rateSet
+        });
+      }
+    }
+
+    let oIdx = 0;
+    for (const og of objGroups.values()) {
+      oIdx++;
+      const details = og.records
+        .map((r) => `${formatDateDE(r.work_date).slice(0, 6)} ${r.title}`)
+        .join(', ');
+      const singleRate = og.rates.size === 1 ? Array.from(og.rates)[0] : null;
+      items.push({
+        id: `li-sammel-obj-${oIdx}`,
+        description: `Objekt ${og.label}: ${details}`,
+        quantity_label: `${formatQtyTwoDecimals(og.hours)} Std`,
+        unit_price_label: singleRate !== null ? formatEuro(singleRate) : 'lt. Aufstellung',
+        amount: og.amount
+      });
+    }
+
+    for (const rec of sortedRecords) {
+      if (rec.materials && rec.materials.length > 0) {
+        const objLabel = getObjectLabel(rec);
+        for (const mat of rec.materials) {
+          const hasMatTotal = typeof mat.total === 'number' && Number.isFinite(mat.total);
+          const hasMatPrice =
+            typeof mat.price_per_unit === 'number' && Number.isFinite(mat.price_per_unit);
+          const matTotal = hasMatTotal
+            ? (mat.total as number)
+            : hasMatPrice
+              ? Math.round((mat.quantity || 0) * (mat.price_per_unit as number) * 100) / 100
+              : 0;
+          items.push({
+            id: `li-mat-${rec.id}-${mat.material_id}`,
+            description: `Material${objLabel ? ` (${objLabel})` : ''}: ${mat.name}`,
+            quantity_label: `${formatQtyTwoDecimals(mat.quantity)} ${mat.unit}`,
+            unit_price_label: hasMatPrice ? formatEuro(mat.price_per_unit as number) : 'inkl.',
+            amount: matTotal
+          });
+        }
+      }
+    }
+  }
+
+  for (const extra of extraItems) {
+    items.push(extra);
+  }
+
+  return items;
+}
+
 export function resolveInvoiceDisplayData(
   invoice: Invoice,
   customers: Customer[],
@@ -936,6 +1195,15 @@ export function resolveInvoiceDisplayData(
     (w) => invoice.work_record_ids.includes(w.id) || w.settlement_id === invoice.id
   );
 
+  const invoiceType: InvoiceTypeMode =
+    invoice.invoice_type ||
+    (invoice.is_pauschal
+      ? 'pauschal'
+      : (invoice.merged_invoice_ids && invoice.merged_invoice_ids.length > 0) ||
+          boundRecords.length > 1
+        ? 'sammel'
+        : 'standard');
+
   let lineItems: InvoiceLineItem[] = [];
   if (invoice.line_items && invoice.line_items.length > 0) {
     lineItems = invoice.line_items.map((item) => ({
@@ -944,7 +1212,19 @@ export function resolveInvoiceDisplayData(
       quantity_label: item.quantity_label.replace(/\s*Std\.$/, ' Std')
     }));
   } else if (boundRecords.length > 0) {
-    lineItems = buildLineItemsFromRecords(boundRecords).map((item) =>
+    const built =
+      invoice.invoice_type === 'sammel'
+        ? buildSammelLineItemsFromRecords(
+            boundRecords,
+            [],
+            invoice.sammel_group_mode || 'chronological',
+            { billingCustomerId: invoice.customer_id, customers }
+          )
+        : buildLineItemsFromRecords(boundRecords, [], {
+            billingCustomerId: invoice.customer_id,
+            customers
+          });
+    lineItems = built.map((item) =>
       invoice.is_storno ? { ...item, amount: -Math.abs(item.amount) } : item
     );
   } else {
@@ -972,7 +1252,8 @@ export function resolveInvoiceDisplayData(
     resolvedIntroText = buildPersonalizedIntroText(
       recipientName,
       Boolean(invoice.is_pauschal),
-      customer
+      customer,
+      invoice.invoice_type
     );
   } else {
     resolvedIntroText = sanitizeIntroTextSalutation(
@@ -992,16 +1273,22 @@ export function resolveInvoiceDisplayData(
       invoice.customer_number?.trim() ||
       customer?.customer_number?.trim() ||
       resolveCustomerNumber(invoice.customer_id, customers),
-    contactPerson: ISSUER_CONTACT_PERSON,
+    contactPerson: invoice.contact_person?.trim() || ISSUER_CONTACT_PERSON,
+    referenceText: invoice.reference_text?.trim() || undefined,
     recipientName,
+    recipientAddition: invoice.recipient_addition?.trim() || undefined,
     recipientStreet: invoice.recipient_street ?? customer?.street ?? '',
     recipientZip: invoice.recipient_zip ?? customer?.zip ?? '',
     recipientCity: invoice.recipient_city ?? customer?.city ?? '',
-    recipientCountry: 'Österreich',
+    recipientCountry: invoice.recipient_country?.trim() || 'Österreich',
     servicePeriod,
     subjectText: invoice.subject_text?.trim() || undefined,
     introText: resolvedIntroText,
     closingText: invoice.closing_text?.trim() || undefined,
+    taxNoteText: invoice.tax_note_text,
+    footerGreetingText: invoice.footer_greeting_text?.trim() || undefined,
+    invoiceType,
+    sammelGroupMode: invoice.sammel_group_mode,
     isPauschal: invoice.is_pauschal,
     lineItems,
     totalAmount: invoice.total_amount,
@@ -1119,6 +1406,13 @@ function generateInvoicePdf(
   doc.setTextColor(15, 15, 15);
   doc.text(data.recipientName, 20, addrY);
 
+  if (data.recipientAddition && data.recipientAddition.trim()) {
+    addrY += 4.6;
+    doc.setFontSize(9.2);
+    doc.text(data.recipientAddition.trim(), 20, addrY);
+    doc.setFontSize(10);
+  }
+
   if (data.recipientStreet.trim()) {
     addrY += 4.6;
     doc.text(data.recipientStreet.trim(), 20, addrY);
@@ -1159,6 +1453,11 @@ function generateInvoicePdf(
   doc.text('Ihr Ansprechpartner', metaLeftX, 77);
   doc.text(data.contactPerson, metaRightX, 77, { align: 'right' });
 
+  if (data.referenceText && data.referenceText.trim()) {
+    doc.text('Referenz / Objekt', metaLeftX, 81);
+    doc.text(data.referenceText.trim(), metaRightX, 81, { align: 'right' });
+  }
+
   // Betreffzeile
   const contentLeftX = 22;
   const contentRightX = 192;
@@ -1172,9 +1471,11 @@ function generateInvoicePdf(
     data.subjectText?.trim() ||
     (data.isStorno
       ? `Stornorechnung Nr. ${data.invoiceNumber}`
-      : data.isPauschal
-        ? `Pauschalrechnung Nr. ${data.invoiceNumber}`
-        : `Rechnungs Nr. ${data.invoiceNumber}`);
+      : data.invoiceType === 'sammel'
+        ? `Sammelrechnung Nr. ${data.invoiceNumber}`
+        : data.isPauschal || data.invoiceType === 'pauschal'
+          ? `Pauschalrechnung Nr. ${data.invoiceNumber}`
+          : `Rechnungs Nr. ${data.invoiceNumber}`);
   doc.text(resolvedSubject, contentLeftX, y);
 
   // Anschreiben / Einleitungstext mit direkter Empfänger-Ansprache
@@ -1278,12 +1579,22 @@ function generateInvoicePdf(
 
   y += 6.5;
 
-  // Zeile 2: §6 Abs. 1 Z 27 UStG 1994 (weiß)
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9);
-  doc.text(TAX_EXEMPTION_CLAUSE, colDescX, y + 4.6);
+  // Zeile 2: Steuerhinweis (Standard §6 Abs. 1 Z 27 UStG 1994 oder benutzerdefiniert)
+  const resolvedTaxNote =
+    data.taxNoteText === 'KEINE'
+      ? ''
+      : data.taxNoteText !== undefined && data.taxNoteText.trim() !== ''
+        ? data.taxNoteText.trim()
+        : TAX_EXEMPTION_CLAUSE;
 
-  y += 6.8;
+  if (resolvedTaxNote) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.text(resolvedTaxNote, colDescX, y + 4.6);
+    y += 6.8;
+  } else {
+    y += 1.5;
+  }
 
   // Zeile 3: Gesamtbetrag brutto (grauer Balken, fett)
   doc.setFillColor(230, 232, 235);
@@ -1305,7 +1616,12 @@ function generateInvoicePdf(
         data.paymentTermsText || 'Zahlungsbedingungen: Rechnungsbetrag dankend bar erhalten.';
       const wrappedCash = doc.splitTextToSize(cashTerms, tableWidth) as string[];
       doc.text(wrappedCash, contentLeftX, y);
-      y += wrappedCash.length * 4.5 + 4;
+      y += wrappedCash.length * 4.5 + 3;
+      if (data.closingText?.trim()) {
+        const closingLines = doc.splitTextToSize(data.closingText.trim(), tableWidth) as string[];
+        doc.text(closingLines, contentLeftX, y);
+        y += closingLines.length * 4.5 + 4;
+      }
     } else {
       const termsLines = doc.splitTextToSize(
         data.paymentTermsText || PAYMENT_TERMS_CLAUSE,
@@ -1314,7 +1630,9 @@ function generateInvoicePdf(
       doc.text(termsLines, contentLeftX, y);
       y += termsLines.length * 4.5 + 3;
 
-      if (data.closingText?.trim()) {
+      if (data.closingText === 'KEINE') {
+        y += 2;
+      } else if (data.closingText?.trim()) {
         const closingLines = doc.splitTextToSize(data.closingText.trim(), tableWidth) as string[];
         doc.text(closingLines, contentLeftX, y);
         y += closingLines.length * 4.5 + 4;
@@ -1339,9 +1657,13 @@ function generateInvoicePdf(
     y += 4;
   }
 
-  doc.text('Mit freundlichen Grüßen', contentLeftX, y);
-  y += 4.5;
-  doc.text(ISSUER_CONTACT_PERSON, contentLeftX, y);
+  const greetingBlock =
+    data.footerGreetingText?.trim() || `Mit freundlichen Grüßen\n${ISSUER_CONTACT_PERSON}`;
+  const greetingLines = greetingBlock.split(/\r?\n/);
+  for (const gLine of greetingLines) {
+    doc.text(gLine.trim(), contentLeftX, y);
+    y += 4.5;
+  }
 
   // DIN-Marken, Seitenzahlen & 4-spaltige Fußzeile auf allen Seiten rendern
   const totalPages = doc.getNumberOfPages();

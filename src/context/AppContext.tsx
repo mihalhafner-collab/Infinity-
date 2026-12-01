@@ -7,6 +7,8 @@ import {
   WorkRecord,
   Invoice,
   InvoiceLineItem,
+  InvoiceTypeMode,
+  SammelGroupMode,
   Inquiry,
   Offer,
   Order,
@@ -34,6 +36,7 @@ import {
   buildLineItemsFromRecords,
   buildPaymentTermsClause,
   buildPersonalizedIntroText,
+  buildSammelLineItemsFromRecords,
   computeNextCustomerNumber,
   computeNextInvoiceNumber,
   computeServicePeriod,
@@ -207,6 +210,7 @@ interface AppContextType {
       extraItems?: InvoiceLineItem[];
       customLineItems?: InvoiceLineItem[];
       issueDate?: string;
+      dueDate?: string;
       servicePeriod?: string;
       invoiceNumber?: string;
       dueDays?: number;
@@ -215,9 +219,21 @@ interface AppContextType {
       subjectText?: string;
       introText?: string;
       closingText?: string;
+      taxNoteText?: string;
+      footerGreetingText?: string;
+      invoiceType?: InvoiceTypeMode;
+      sammelGroupMode?: SammelGroupMode;
       isPauschal?: boolean;
       replaceInvoiceIds?: string[];
       paidInCash?: boolean;
+      recipientName?: string;
+      recipientAddition?: string;
+      recipientStreet?: string;
+      recipientZip?: string;
+      recipientCity?: string;
+      recipientCountry?: string;
+      contactPerson?: string;
+      referenceText?: string;
     }
   ) => Invoice;
   updateInvoice: (invoiceId: string, patch: Partial<Invoice>) => void;
@@ -2275,6 +2291,7 @@ export const AppProvider: React.FC<{
       extraItems?: InvoiceLineItem[];
       customLineItems?: InvoiceLineItem[];
       issueDate?: string;
+      dueDate?: string;
       servicePeriod?: string;
       invoiceNumber?: string;
       dueDays?: number;
@@ -2283,9 +2300,21 @@ export const AppProvider: React.FC<{
       subjectText?: string;
       introText?: string;
       closingText?: string;
+      taxNoteText?: string;
+      footerGreetingText?: string;
+      invoiceType?: InvoiceTypeMode;
+      sammelGroupMode?: SammelGroupMode;
       isPauschal?: boolean;
       replaceInvoiceIds?: string[];
       paidInCash?: boolean;
+      recipientName?: string;
+      recipientAddition?: string;
+      recipientStreet?: string;
+      recipientZip?: string;
+      recipientCity?: string;
+      recipientCountry?: string;
+      contactPerson?: string;
+      referenceText?: string;
     }
   ): Invoice => {
     const replaceIds = (options?.replaceInvoiceIds || []).filter(Boolean);
@@ -2310,16 +2339,35 @@ export const AppProvider: React.FC<{
     const issueDate = options?.issueDate || getTodayLocalIso();
     const paidInCash = Boolean(options?.paidInCash);
     const dueDays = paidInCash ? 0 : (options?.dueDays ?? 14);
-    const dueDate = addDaysIso(issueDate, dueDays);
+    const dueDate = options?.dueDate?.trim() || addDaysIso(issueDate, dueDays);
+
+    const invoiceType: InvoiceTypeMode =
+      options?.invoiceType ||
+      (options?.isPauschal
+        ? 'pauschal'
+        : replaceIds.length > 0 || selectedRecords.length > 1
+          ? 'sammel'
+          : 'standard');
 
     const lineItems =
       options?.customLineItems && options.customLineItems.length > 0
         ? options.customLineItems
-        : buildLineItemsFromRecords(selectedRecords, options?.extraItems || [], {
-            billingCustomerId: effectiveCustomerId,
-            customers,
-            properties
-          });
+        : invoiceType === 'sammel'
+          ? buildSammelLineItemsFromRecords(
+              selectedRecords,
+              options?.extraItems || [],
+              options?.sammelGroupMode || 'chronological',
+              {
+                billingCustomerId: effectiveCustomerId,
+                customers,
+                properties
+              }
+            )
+          : buildLineItemsFromRecords(selectedRecords, options?.extraItems || [], {
+              billingCustomerId: effectiveCustomerId,
+              customers,
+              properties
+            });
     const total = Math.round(lineItems.reduce((sum, item) => sum + item.amount, 0) * 100) / 100;
 
     const remainingInvoicesForNumber =
@@ -2373,10 +2421,15 @@ export const AppProvider: React.FC<{
           ? 'partially_paid'
           : 'unpaid';
 
-    const recipientName = cust?.name || 'Kunde';
+    const recipientName = options?.recipientName?.trim() || cust?.name || 'Kunde';
     const resolvedIntroText = options?.introText?.trim()
       ? sanitizeIntroTextSalutation(options.introText, recipientName, cust)
-      : buildPersonalizedIntroText(recipientName, Boolean(options?.isPauschal), cust);
+      : buildPersonalizedIntroText(
+          recipientName,
+          Boolean(options?.isPauschal || invoiceType === 'pauschal'),
+          cust,
+          invoiceType
+        );
 
     const newInvoice: Invoice = {
       id: `inv-${Date.now()}`,
@@ -2384,14 +2437,25 @@ export const AppProvider: React.FC<{
       customer_id: effectiveCustomerId,
       customer_number: resolvedCustomerNum,
       billing_customer_name: recipientName,
-      recipient_street: cust?.street || '',
-      recipient_zip: cust?.zip || '',
-      recipient_city: cust?.city || '',
+      recipient_addition: options?.recipientAddition?.trim() || undefined,
+      recipient_street:
+        options?.recipientStreet !== undefined ? options.recipientStreet.trim() : cust?.street || '',
+      recipient_zip:
+        options?.recipientZip !== undefined ? options.recipientZip.trim() : cust?.zip || '',
+      recipient_city:
+        options?.recipientCity !== undefined ? options.recipientCity.trim() : cust?.city || '',
+      recipient_country: options?.recipientCountry?.trim() || 'Österreich',
+      contact_person: options?.contactPerson?.trim() || undefined,
+      reference_text: options?.referenceText?.trim() || undefined,
       service_period: servicePeriod,
       subject_text: options?.subjectText?.trim() || undefined,
       intro_text: resolvedIntroText,
       closing_text: options?.closingText?.trim() || undefined,
-      is_pauschal: Boolean(options?.isPauschal),
+      tax_note_text: options?.taxNoteText !== undefined ? options.taxNoteText : undefined,
+      footer_greeting_text: options?.footerGreetingText?.trim() || undefined,
+      invoice_type: invoiceType,
+      sammel_group_mode: invoiceType === 'sammel' ? options?.sammelGroupMode || 'chronological' : undefined,
+      is_pauschal: Boolean(options?.isPauschal || invoiceType === 'pauschal'),
       merged_invoice_ids: replaceIds.length > 0 ? replaceIds : undefined,
       line_items: lineItems,
       issue_date: issueDate,

@@ -58,6 +58,9 @@ export const InvoicePaperPreview: React.FC<InvoicePaperPreviewProps> = ({
           </p>
           <div className="space-y-0.5 text-[10px] text-neutral-950">
             <p className="font-medium">{data.recipientName}</p>
+            {data.recipientAddition && data.recipientAddition.trim() && (
+              <p className="text-[9px] text-neutral-700">{data.recipientAddition.trim()}</p>
+            )}
             {data.recipientStreet.trim() && <p>{data.recipientStreet}</p>}
             {cityLine && <p>{cityLine}</p>}
             {(data.recipientStreet.trim() || cityLine) && <p>{data.recipientCountry}</p>}
@@ -85,6 +88,12 @@ export const InvoicePaperPreview: React.FC<InvoicePaperPreviewProps> = ({
             <span>Ihr Ansprechpartner</span>
             <span className="text-right">{data.contactPerson}</span>
           </div>
+          {data.referenceText && data.referenceText.trim() && (
+            <div className="flex justify-between gap-1 text-neutral-700">
+              <span>Referenz / Objekt</span>
+              <span className="text-right font-medium">{data.referenceText.trim()}</span>
+            </div>
+          )}
         </div>
       </div>
 
@@ -94,9 +103,11 @@ export const InvoicePaperPreview: React.FC<InvoicePaperPreviewProps> = ({
           {data.subjectText?.trim() ||
             (data.isStorno
               ? `Stornorechnung Nr. ${displayInvNo}`
-              : data.isPauschal
-                ? `Pauschalrechnung Nr. ${displayInvNo}`
-                : `Rechnungs Nr. ${displayInvNo}`)}
+              : data.invoiceType === 'sammel'
+                ? `Sammelrechnung Nr. ${displayInvNo}`
+                : data.isPauschal || data.invoiceType === 'pauschal'
+                  ? `Pauschalrechnung Nr. ${displayInvNo}`
+                  : `Rechnungs Nr. ${displayInvNo}`)}
         </h3>
       </div>
 
@@ -150,7 +161,7 @@ export const InvoicePaperPreview: React.FC<InvoicePaperPreviewProps> = ({
           ))}
         </div>
 
-        {/* Summenblock: Netto -> §6 UStG -> Brutto */}
+        {/* Summenblock: Netto -> Steuerhinweis (§6 UStG) -> Brutto */}
         <div className="mt-1">
           <div className="grid grid-cols-12 bg-[#E6E8EB] py-1 px-1.5 text-[9px] text-neutral-900">
             <div className="col-span-1" />
@@ -158,10 +169,16 @@ export const InvoicePaperPreview: React.FC<InvoicePaperPreviewProps> = ({
             <div className="col-span-4 text-right">{formatEuro(data.totalAmount)}</div>
           </div>
 
-          <div className="grid grid-cols-12 py-1 px-1.5 text-[8.5px] text-neutral-800">
-            <div className="col-span-1" />
-            <div className="col-span-11">{TAX_EXEMPTION_CLAUSE}</div>
-          </div>
+          {data.taxNoteText !== 'KEINE' && (
+            <div className="grid grid-cols-12 py-1 px-1.5 text-[8.5px] text-neutral-800">
+              <div className="col-span-1" />
+              <div className="col-span-11">
+                {data.taxNoteText !== undefined && data.taxNoteText.trim() !== ''
+                  ? data.taxNoteText.trim()
+                  : TAX_EXEMPTION_CLAUSE}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-12 bg-[#E6E8EB] py-1 px-1.5 font-bold text-[9.5px] text-neutral-950">
             <div className="col-span-1" />
@@ -175,14 +192,19 @@ export const InvoicePaperPreview: React.FC<InvoicePaperPreviewProps> = ({
       <div className="mt-3.5 space-y-2 text-[9px] text-neutral-900">
         {!data.isStorno &&
           (data.isPaidInCash ? (
-            <p className="whitespace-pre-line">
-              {data.paymentTermsText ||
-                'Zahlungsbedingungen: Rechnungsbetrag dankend bar erhalten.'}
-            </p>
+            <>
+              <p className="whitespace-pre-line">
+                {data.paymentTermsText ||
+                  'Zahlungsbedingungen: Rechnungsbetrag dankend bar erhalten.'}
+              </p>
+              {data.closingText?.trim() && data.closingText !== 'KEINE' && (
+                <p className="whitespace-pre-line">{data.closingText.trim()}</p>
+              )}
+            </>
           ) : (
             <>
               <p className="whitespace-pre-line">{data.paymentTermsText || PAYMENT_TERMS_CLAUSE}</p>
-              {data.closingText?.trim() ? (
+              {data.closingText === 'KEINE' ? null : data.closingText?.trim() ? (
                 <p className="whitespace-pre-line">{data.closingText.trim()}</p>
               ) : (
                 <p>
@@ -194,10 +216,8 @@ export const InvoicePaperPreview: React.FC<InvoicePaperPreviewProps> = ({
               )}
             </>
           ))}
-        <p className="pt-1">
-          Mit freundlichen Grüßen
-          <br />
-          {ISSUER_CONTACT_PERSON}
+        <p className="pt-1 whitespace-pre-line">
+          {data.footerGreetingText?.trim() || `Mit freundlichen Grüßen\n${ISSUER_CONTACT_PERSON}`}
         </p>
       </div>
 

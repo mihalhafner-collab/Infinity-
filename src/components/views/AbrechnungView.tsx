@@ -31,6 +31,8 @@ import {
   RotateCcw,
   Clock,
   ChevronRight,
+  Layers,
+  FolderKanban,
   X
 } from 'lucide-react';
 import { Invoice, PaymentItem } from '../../types/index.ts';
@@ -411,6 +413,20 @@ export const AbrechnungView: React.FC = () => {
                 <span className="font-semibold">Grund: </span>
                 {selectedInvoice.storno_reason}
               </div>
+            )}
+
+            {!selectedInvoice.is_storno && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedInvoiceId(selectedInvoice.id);
+                  setActiveModal('RECHNUNG_VOLL_BEARBEITEN');
+                }}
+                className="w-full h-10 px-3 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-[#3138A0] font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors"
+              >
+                <Pencil size={13} />
+                <span>Im Rechnungs-Baukasten bearbeiten (Textbausteine & Positionen)</span>
+              </button>
             )}
           </div>
 
@@ -854,6 +870,11 @@ export const AbrechnungView: React.FC = () => {
                                 )}
                                 <span>·</span>
                                 <span>{formatDateDE(inv.issue_date)}</span>
+                                {inv.invoice_type === 'sammel' && !inv.is_storno && (
+                                  <span className="text-[#3138A0] font-semibold">
+                                    · Sammelrechnung
+                                  </span>
+                                )}
                                 {inv.is_pauschal && !inv.is_storno && (
                                   <span className="text-[#B4470B] font-semibold">· Pauschal</span>
                                 )}
@@ -1046,6 +1067,34 @@ export const AbrechnungView: React.FC = () => {
 
               {/* UNTEN PLATZIERT & NACH OBEN AUFKLAPPBAR: Alle Listen einklappbar & scrollbar in Daumenreichweite */}
               <div className="mt-auto pt-2 space-y-2.5 shrink-0">
+                {/* 0. Schnellstart Rechnungs-Baukasten: Einzelrechnung · Sammelrechnung · Pauschal */}
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal('RECHNUNG_VORBEREITEN')}
+                    className="h-10 px-2 bg-white hover:bg-indigo-50/60 border border-slate-200 hover:border-[#3138A0] rounded-xl shadow-2xs flex items-center justify-center gap-1.5 text-xs font-bold text-[#3138A0] transition-colors"
+                  >
+                    <Receipt size={14} />
+                    <span>+ Rechnung</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal('SAMMELRECHNUNG_VORBEREITEN')}
+                    className="h-10 px-2 bg-[#3138A0] hover:bg-[#272d82] rounded-xl shadow-2xs flex items-center justify-center gap-1.5 text-xs font-bold text-white transition-colors"
+                  >
+                    <FolderKanban size={14} />
+                    <span>+ Sammel</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal('PAUSCHALRECHNUNG_VORBEREITEN')}
+                    className="h-10 px-2 bg-white hover:bg-indigo-50/60 border border-slate-200 hover:border-[#3138A0] rounded-xl shadow-2xs flex items-center justify-center gap-1.5 text-xs font-bold text-slate-700 transition-colors"
+                  >
+                    <Layers size={14} className="text-[#3138A0]" />
+                    <span>+ Pauschal</span>
+                  </button>
+                </div>
+
                 {/* 1. Eigene Übersicht öffnen: Alle erstellten Rechnungen */}
                 <button
                   type="button"
@@ -1276,7 +1325,7 @@ export const AbrechnungView: React.FC = () => {
                             )}
                           </div>
 
-                          <div className="flex items-center gap-2 shrink-0">
+                          <div className="flex items-center gap-1.5 shrink-0">
                             <span className="font-bold text-xs text-[#B4470B] tabular-nums whitespace-nowrap">
                               {g.totalAmount.toLocaleString('de-DE', {
                                 minimumFractionDigits: 2,
@@ -1284,12 +1333,30 @@ export const AbrechnungView: React.FC = () => {
                               })}{' '}
                               €
                             </span>
+                            {(g.records.length > 1 || g.subCustomerNames.length > 0) && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedCustomerId(g.customer.id);
+                                  setActiveModal('SAMMELRECHNUNG_VORBEREITEN');
+                                }}
+                                className="px-2.5 h-8 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 active:scale-95 text-[#3138A0] text-[10.5px] font-bold rounded-xl transition-all flex items-center justify-center"
+                                title="Als Sammelrechnung öffnen"
+                              >
+                                Sammel
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setSelectedCustomerId(g.customer.id);
-                                setActiveModal('RECHNUNG_VORBEREITEN');
+                                setActiveModal(
+                                  g.records.length > 1 || g.subCustomerNames.length > 0
+                                    ? 'SAMMELRECHNUNG_VORBEREITEN'
+                                    : 'RECHNUNG_VORBEREITEN'
+                                );
                               }}
                               className="px-3 h-8 bg-[#3138A0] hover:bg-[#272d82] active:scale-95 text-white text-[11px] font-bold rounded-xl shadow-2xs transition-all flex items-center justify-center"
                             >
@@ -1331,6 +1398,21 @@ export const AbrechnungView: React.FC = () => {
             </div>
 
             <div className="flex-1 overflow-y-auto py-3 space-y-3 text-xs text-slate-700">
+              {!editingInvoice.is_storno && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetId = editingInvoice.id;
+                    setEditingInvoice(null);
+                    setSelectedInvoiceId(targetId);
+                    setActiveModal('RECHNUNG_VOLL_BEARBEITEN');
+                  }}
+                  className="w-full h-10 px-3 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-[#3138A0] font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <FolderKanban size={14} />
+                  <span>Im vollen Rechnungs-Baukasten öffnen (Textbausteine & Positionen)</span>
+                </button>
+              )}
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="font-semibold block mb-1">Belegnummer</label>

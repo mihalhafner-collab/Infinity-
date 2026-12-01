@@ -171,6 +171,12 @@ export const PlusMenuModal: React.FC = () => {
       case 'abrechnung_vorbereiten':
         setActiveModal('RECHNUNG_VORBEREITEN');
         break;
+      case 'sammelrechnung_vorbereiten':
+        setActiveModal('SAMMELRECHNUNG_VORBEREITEN');
+        break;
+      case 'pauschalrechnung_vorbereiten':
+        setActiveModal('PAUSCHALRECHNUNG_VORBEREITEN');
+        break;
       case 'guv_oeffnen':
         setActiveModal('OPEN_GUV_TAB');
         break;
@@ -331,11 +337,12 @@ export const PlusMenuModal: React.FC = () => {
 
     if (currentScreen === 'M04_ABRECHNUNG') {
       return [
-        { key: 'abrechnung_vorbereiten', label: 'Abrechnung vorbereiten', icon: Receipt, isPrimary: true },
+        { key: 'abrechnung_vorbereiten', label: 'Einzelrechnung im Baukasten erstellen', icon: Receipt, isPrimary: true },
+        { key: 'sammelrechnung_vorbereiten', label: 'Sammelrechnung erstellen', icon: Receipt },
+        { key: 'pauschalrechnung_vorbereiten', label: 'Pauschalrechnung erstellen', icon: Receipt },
         { key: 'guv_oeffnen', label: 'Gewinn & Verlust / Pauschalierung', icon: Scale },
         { key: 'zahlung_erfassen', label: 'Zahlung erfassen', icon: CreditCard },
         { key: 'arbeit_nachtragen', label: 'Arbeit nachtragen', icon: Clock },
-        { key: 'termin_anlegen', label: 'Termin anlegen', icon: CalendarPlus },
       ];
     }
 

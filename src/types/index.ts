@@ -141,19 +141,30 @@ export interface InvoiceLineItem {
   amount: number;
 }
 
+export type InvoiceTypeMode = 'standard' | 'sammel' | 'pauschal';
+export type SammelGroupMode = 'chronological' | 'by_service' | 'by_object';
+
 export interface Invoice {
   id: string;
   invoice_number: string; // e.g. "RE-75/2026"
   customer_id: string;
   customer_number?: string;
   billing_customer_name: string;
+  recipient_addition?: string;
   recipient_street?: string;
   recipient_zip?: string;
   recipient_city?: string;
+  recipient_country?: string;
+  contact_person?: string;
+  reference_text?: string;
   service_period?: string | null;
   subject_text?: string;
   intro_text?: string;
   closing_text?: string;
+  tax_note_text?: string;
+  footer_greeting_text?: string;
+  invoice_type?: InvoiceTypeMode;
+  sammel_group_mode?: SammelGroupMode;
   is_pauschal?: boolean;
   merged_invoice_ids?: string[];
   line_items?: InvoiceLineItem[];

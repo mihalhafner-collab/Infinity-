@@ -1,151 +1,496 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { InvoiceLineItem, WorkRecord, useApp } from '../../context/AppContext.tsx';
+import React, { useEffect, useRef, useState } from 'react';
+import { useApp } from '../../context/AppContext.tsx';
 import { InvoicePaperPreview } from '../common/InvoicePaperPreview.tsx';
 import { CollapsibleCard } from '../common/CollapsibleCard.tsx';
 import { CustomerSelectField } from '../common/CustomerSelectField.tsx';
 import {
-  DEFAULT_INVOICE_INTRO_TEXT,
-  DEFAULT_PAUSCHAL_INTRO_TEXT,
+  DEFAULT_INVOICE_INTRO_BODY,
+  DEFAULT_PAUSCHAL_INTRO_BODY,
+  DEFAULT_SAMMEL_INTRO_BODY,
   HAFNER_LOGO_URL,
   ISSUER_CONTACT_PERSON,
   ResolvedInvoiceData,
+  TAX_EXEMPTION_CLAUSE,
   addDaysIso,
   buildLineItemsFromRecords,
   buildPaymentTermsClause,
-  buildPersonalizedIntroText,
+  buildSammelLineItemsFromRecords,
+  computeNextCustomerNumber,
   computeNextInvoiceNumber,
   computeServicePeriod,
   detectRecipientSalutation,
+  ensureHafnerLogoLoaded,
   formatDateDE,
   formatEuro,
-  formatQtyNumber,
   formatQtyTwoDecimals,
   getCustomerBillingRecipient,
   getEffectiveBillingCustomerId,
   getTodayLocalIso,
   replaceIntroSalutation,
-  resolveCustomerNumber,
-  sanitizeIntroTextSalutation
+  resolveCustomerNumber
 } from '../../utils/invoicePdf.ts';
 import {
-  AlertTriangle,
-  Car,
-  Check,
-  Edit3,
+  InvoiceLineItem,
+  InvoiceTypeMode,
+  SammelGroupMode,
+  WorkRecord
+} from '../../types/index.ts';
+import {
+  X,
   FileText,
+  Mail,
+  Receipt,
+  Car,
+  Plus,
+  Minus,
+  RotateCcw,
+  AlertTriangle,
+  User,
   Hash,
+  Check,
+  Pencil,
   Home,
   Layers,
-  Mail,
-  Minus,
-  Pencil,
-  Plus,
-  Receipt,
-  RotateCcw,
   Trash2,
-  User,
-  X
+  Edit3,
+  Copy,
+  ArrowUp,
+  ArrowDown,
+  BookmarkPlus,
+  Sliders,
+  Sparkles,
+  Calendar,
+  FolderKanban
 } from 'lucide-react';
 
-type PaymentTermChoice = '0' | '7' | '14' | '30' | 'cash';
+type PaymentTermsChoice = '0' | '7' | '14' | '30' | 'skonto2' | 'skonto3' | 'cash' | 'transfer_paid';
 
-type IntroTemplateKey = 'standard' | 'pauschal' | 'sammel' | 'objekt' | 'kurz';
+interface SavedCustomSnippet {
+  id: string;
+  category: 'subject' | 'intro' | 'position' | 'payment' | 'closing';
+  label: string;
+  text: string;
+  unit?: string;
+  unitPrice?: number;
+}
 
-const INTRO_TEMPLATES: Array<{
-  key: IntroTemplateKey;
+const CUSTOM_SNIPPETS_STORAGE_KEY = 'hafner_invoice_custom_snippets_v1';
+
+function loadSavedSnippets(): SavedCustomSnippet[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_SNIPPETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistSavedSnippets(snippets: SavedCustomSnippet[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(CUSTOM_SNIPPETS_STORAGE_KEY, JSON.stringify(snippets));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function parseDecimalInput(val: string): number {
+  const cleaned = val.trim().replace(/\s+/g, '');
+  if (!cleaned) return 0;
+  let normalized = '';
+  if (cleaned.includes(',')) {
+    normalized = cleaned.replace(/\./g, '').replace(',', '.').replace(/[^0-9.]/g, '');
+  } else if (/^\d{1,3}(\.\d{3})+$/.test(cleaned) || (cleaned.match(/\./g) || []).length > 1) {
+    normalized = cleaned.replace(/\./g, '').replace(/[^0-9]/g, '');
+  } else {
+    normalized = cleaned.replace(/[^0-9.]/g, '');
+  }
+  const n = parseFloat(normalized);
+  return Number.isNaN(n) || n < 0 ? 0 : n;
+}
+
+function parseSignedDecimalInput(val: string): number {
+  const trimmed = val.trim();
+  const isNeg = trimmed.startsWith('-');
+  const abs = parseDecimalInput(trimmed);
+  return isNeg ? -abs : abs;
+}
+
+function stepInvoiceCodeString(current: string, delta: number, fallbackYear: string): string {
+  const trimmed = current.trim();
+  const reSlash = trimmed.match(/^(RE-)(\d+)(\/\d{4})$/i);
+  if (reSlash) {
+    const nextNum = Math.max(1, parseInt(reSlash[2], 10) + delta);
+    return `${reSlash[1].toUpperCase()}${nextNum}${reSlash[3]}`;
+  }
+  const reYearDash = trimmed.match(/^(RE-\d{4}-)(\d+)$/i);
+  if (reYearDash) {
+    const rawNum = reYearDash[2];
+    const nextNum = Math.max(1, parseInt(rawNum, 10) + delta);
+    const padded = String(nextNum).padStart(rawNum.length, '0');
+    return `${reYearDash[1].toUpperCase()}${padded}`;
+  }
+  const genericTrailing = trimmed.match(/^(.*?)(\d+)([^0-9]*)$/);
+  if (genericTrailing) {
+    const rawNum = genericTrailing[2];
+    const nextNum = Math.max(1, parseInt(rawNum, 10) + delta);
+    return `${genericTrailing[1]}${nextNum}${genericTrailing[3]}`;
+  }
+  const baseSeq = Math.max(1, 75 + delta);
+  return `RE-${baseSeq}/${fallbackYear}`;
+}
+
+function stepCustomerCodeString(current: string, delta: number): string {
+  const trimmed = current.trim();
+  const m = trimmed.match(/^(.*?)(\d+)$/);
+  if (m) {
+    const rawDigits = m[2];
+    const nextVal = Math.max(1, parseInt(rawDigits, 10) + delta);
+    const padded =
+      rawDigits.startsWith('0') && String(nextVal).length < rawDigits.length
+        ? String(nextVal).padStart(rawDigits.length, '0')
+        : String(nextVal);
+    return `${m[1]}${padded}`;
+  }
+  return String(Math.max(1, 1001 + delta));
+}
+
+const SUBJECT_TEMPLATES: ReadonlyArray<{
+  key: string;
+  label: string;
+  template: string;
+}> = [
+  {
+    key: 'standard',
+    label: 'Standard Rechnung',
+    template: 'Rechnungs Nr. {RECHNUNGSNUMMER}'
+  },
+  {
+    key: 'sammel',
+    label: 'Sammelrechnung',
+    template: 'Sammelrechnung Nr. {RECHNUNGSNUMMER} – {ZEITRAUM}'
+  },
+  {
+    key: 'monat',
+    label: 'Monatsabrechnung',
+    template: 'Monatsabrechnung {MONAT} – Nr. {RECHNUNGSNUMMER}'
+  },
+  {
+    key: 'pauschal',
+    label: 'Pauschalrechnung',
+    template: 'Pauschalrechnung Nr. {RECHNUNGSNUMMER}'
+  },
+  {
+    key: 'objekt',
+    label: 'Objektbetreuung',
+    template: 'Grünraumpflege & Objektbetreuung – Nr. {RECHNUNGSNUMMER}'
+  },
+  {
+    key: 'winter',
+    label: 'Winterdienst',
+    template: 'Winterdienst & Schneeräumung – Nr. {RECHNUNGSNUMMER}'
+  },
+  {
+    key: 'teil',
+    label: 'Teilrechnung',
+    template: 'Teilrechnung Nr. {RECHNUNGSNUMMER}'
+  },
+  {
+    key: 'schluss',
+    label: 'Schlussrechnung',
+    template: 'Schlussrechnung Nr. {RECHNUNGSNUMMER}'
+  }
+];
+
+const INTRO_TEMPLATES: ReadonlyArray<{
+  key: string;
   label: string;
   text: string;
 }> = [
   {
     key: 'standard',
     label: 'Standard',
-    text: DEFAULT_INVOICE_INTRO_TEXT
-  },
-  {
-    key: 'pauschal',
-    label: 'Pauschal',
-    text: DEFAULT_PAUSCHAL_INTRO_TEXT
+    text: `Sehr geehrte Damen und Herren,\n${DEFAULT_INVOICE_INTRO_BODY}`
   },
   {
     key: 'sammel',
     label: 'Sammelrechnung',
-    text: 'Sehr geehrte Damen und Herren,\nvielen Dank für die gute Zusammenarbeit!\nHiermit rechne ich die im Leistungszeitraum durchgeführten Arbeiten gesammelt ab:'
+    text: `Sehr geehrte Damen und Herren,\n${DEFAULT_SAMMEL_INTRO_BODY}`
   },
   {
-    key: 'objekt',
-    label: 'Objekt / Sub',
-    text: 'Sehr geehrte Damen und Herren,\nhiermit stelle ich Ihnen die durchgeführten Objekt- und Grünraumarbeiten gemäß Aufstellung in Rechnung:'
+    key: 'monat',
+    label: 'Monatsabrechnung',
+    text: 'Sehr geehrte Damen und Herren,\nvereinbarungsgemäß stelle ich Ihnen die im Leistungszeitraum {ZEITRAUM} durchgeführten Grünraum- und Pflegearbeiten wie folgt in Rechnung:'
+  },
+  {
+    key: 'hausverwaltung',
+    label: 'Hausverwaltung / Objekte',
+    text: 'Sehr geehrte Damen und Herren,\nfür die laufende Grünraum- und Liegenschaftsbetreuung der betreuten Objekte im Zeitraum {ZEITRAUM} erlaube ich mir folgende Leistungen in Rechnung zu stellen:'
+  },
+  {
+    key: 'pauschal',
+    label: 'Pauschalvereinbarung',
+    text: `Sehr geehrte Damen und Herren,\n${DEFAULT_PAUSCHAL_INTRO_BODY}`
+  },
+  {
+    key: 'pflege',
+    label: 'Laufende Gartenpflege',
+    text: 'Sehr geehrte Damen und Herren,\nvielen Dank für die angenehme Zusammenarbeit! Für die durchgeführte Garten- und Grünraumpflege stelle ich Ihnen wie vereinbart folgende Leistungen in Rechnung:'
+  },
+  {
+    key: 'angebot',
+    label: 'Lt. Angebot / Vereinbarung',
+    text: 'Sehr geehrte Damen und Herren,\nvielen Dank für Ihren Auftrag! Gemäß unserer Vereinbarung bzw. Besprechung vor Ort stelle ich Ihnen folgende Arbeiten in Rechnung:'
+  },
+  {
+    key: 'winter',
+    label: 'Winterdienst',
+    text: 'Sehr geehrte Damen und Herren,\nfür den durchgeführten Winterdienst (Schneeräumung und Streudienst) im Zeitraum {ZEITRAUM} stelle ich Ihnen wie vereinbart in Rechnung:'
   },
   {
     key: 'kurz',
-    label: 'Kurzfassung',
-    text: 'Sehr geehrte Damen und Herren,\nvielen Dank für Ihren Auftrag. Abrechnung der durchgeführten Leistungen:'
+    label: 'Kurz & Direkt',
+    text: 'Sehr geehrte Damen und Herren,\nfür die durchgeführten Arbeiten erlaube ich mir folgende Positionen in Rechnung zu stellen:'
   }
 ];
 
-const PAUSCHAL_TITLE_PRESETS = [
-  'Garten- & Grünraumpflege pauschal',
-  'Dauerpflege / Objektbetreuung pauschal',
-  'Sammelabrechnung durchgeführte Arbeiten pauschal',
-  'Außenanlagen- & Winterdienstbetreuung pauschal'
+const POSITION_TEMPLATES: ReadonlyArray<{
+  key: string;
+  label: string;
+  description: string;
+  unit: string;
+  defaultQty: number;
+  defaultPrice: number;
+}> = [
+  {
+    key: 'gartenpflege',
+    label: 'Gartenpflege (Std)',
+    description: 'Garten- und Grünraumpflege lt. Arbeitsnachweis',
+    unit: 'Std',
+    defaultQty: 1,
+    defaultPrice: 50
+  },
+  {
+    key: 'rasen',
+    label: 'Rasenschnitt & Kanten',
+    description: 'Rasenschnitt inkl. Kantenpflege und Flächenreinigung',
+    unit: 'Std',
+    defaultQty: 1,
+    defaultPrice: 50
+  },
+  {
+    key: 'hecke',
+    label: 'Heckenschnitt',
+    description: 'Heckenschnitt inkl. Formschnitt und Aufräumarbeiten',
+    unit: 'Std',
+    defaultQty: 1,
+    defaultPrice: 50
+  },
+  {
+    key: 'baumschnitt',
+    label: 'Strauch- & Baumschnitt',
+    description: 'Fachgerechter Strauch-, Obstbaum- und Gehölzschnitt',
+    unit: 'Std',
+    defaultQty: 1,
+    defaultPrice: 55
+  },
+  {
+    key: 'unkraut',
+    label: 'Beetpflege & Unkraut',
+    description: 'Unkrautentfernung, Beet- und Rabattenpflege',
+    unit: 'Std',
+    defaultQty: 1,
+    defaultPrice: 50
+  },
+  {
+    key: 'laub',
+    label: 'Laubentfernung',
+    description: 'Laubentfernung und Saisonpflege der Grünflächen',
+    unit: 'Std',
+    defaultQty: 1,
+    defaultPrice: 50
+  },
+  {
+    key: 'entsorgung',
+    label: 'Grünschnitt-Entsorgung',
+    description: 'Grünschnitt-Abtransport und fachgerechte Entsorgung',
+    unit: 'Psch',
+    defaultQty: 1,
+    defaultPrice: 25
+  },
+  {
+    key: 'anfahrt',
+    label: 'Anfahrtspauschale',
+    description: 'An- und Abfahrtspauschale Einsatzfahrzeug',
+    unit: 'Psch',
+    defaultQty: 1,
+    defaultPrice: 25
+  },
+  {
+    key: 'maschinen',
+    label: 'Maschineneinsatz',
+    description: 'Maschinen- und Spezialgeräteeinsatzpauschale',
+    unit: 'Psch',
+    defaultQty: 1,
+    defaultPrice: 20
+  },
+  {
+    key: 'kleinmaterial',
+    label: 'Kleinmaterial',
+    description: 'Klein- und Verbrauchsmaterial (Treibstoff, Faden, Befestigung)',
+    unit: 'Psch',
+    defaultQty: 1,
+    defaultPrice: 15
+  },
+  {
+    key: 'winterdienst',
+    label: 'Winterdienst',
+    description: 'Winterdienst: Schneeräumung und Streudienst',
+    unit: 'Psch',
+    defaultQty: 1,
+    defaultPrice: 65
+  },
+  {
+    key: 'objektpauschale',
+    label: 'Monatspauschale Objekt',
+    description: 'Pauschale Grünraum- und Objektbetreuung',
+    unit: 'Psch',
+    defaultQty: 1,
+    defaultPrice: 250
+  }
 ];
 
-const MONTH_NAMES_DE = [
-  'Jänner',
-  'Februar',
-  'März',
-  'April',
-  'Mai',
-  'Juni',
-  'Juli',
-  'August',
-  'September',
-  'Oktober',
-  'November',
-  'Dezember'
+const UNIT_PRESETS = ['Std', 'Psch', 'm²', 'lfm', 'Stk', 'Fuhre', 'm³', 'Tag'] as const;
+
+const PAYMENT_TERMS_TEMPLATES: ReadonlyArray<{
+  key: PaymentTermsChoice;
+  label: string;
+  dueDays: number;
+  isCash: boolean;
+  text: string;
+}> = [
+  {
+    key: '14',
+    label: '14 Tage netto',
+    dueDays: 14,
+    isCash: false,
+    text: 'Zahlungsbedingungen: Zahlung innerhalb von 14 Tagen ab Rechnungseingang ohne Abzüge.'
+  },
+  {
+    key: '7',
+    label: '7 Tage netto',
+    dueDays: 7,
+    isCash: false,
+    text: 'Zahlungsbedingungen: Zahlung innerhalb von 7 Tagen ab Rechnungseingang ohne Abzüge.'
+  },
+  {
+    key: '0',
+    label: 'Sofort fällig',
+    dueDays: 0,
+    isCash: false,
+    text: 'Zahlungsbedingungen: Sofort nach Rechnungseingang ohne Abzüge fällig.'
+  },
+  {
+    key: '30',
+    label: '30 Tage netto',
+    dueDays: 30,
+    isCash: false,
+    text: 'Zahlungsbedingungen: Zahlung innerhalb von 30 Tagen ab Rechnungseingang ohne Abzüge.'
+  },
+  {
+    key: 'skonto2',
+    label: '2 % Skonto (7 T.)',
+    dueDays: 14,
+    isCash: false,
+    text: 'Zahlungsbedingungen: 2 % Skonto bei Zahlung innerhalb von 7 Tagen, ansonsten 14 Tage netto ohne Abzüge.'
+  },
+  {
+    key: 'skonto3',
+    label: '3 % Skonto (7 T.)',
+    dueDays: 14,
+    isCash: false,
+    text: 'Zahlungsbedingungen: 3 % Skonto bei Zahlung innerhalb von 7 Tagen, ansonsten 14 Tage netto ohne Abzüge.'
+  },
+  {
+    key: 'cash',
+    label: 'Bar erhalten',
+    dueDays: 0,
+    isCash: true,
+    text: 'Zahlungsbedingungen: Rechnungsbetrag dankend bar erhalten.'
+  },
+  {
+    key: 'transfer_paid',
+    label: 'Bereits überwiesen',
+    dueDays: 0,
+    isCash: true,
+    text: 'Zahlungsbedingungen: Rechnungsbetrag bereits dankend per Überweisung erhalten.'
+  }
 ];
 
-function normalizeGermanDecimalString(raw: string): string {
-  const trimmed = raw.trim().replace(/\s+/g, '');
-  if (!trimmed) return '';
-  if (trimmed.includes(',')) {
-    return trimmed.replace(/\./g, '').replace(',', '.').replace(/[^0-9.]/g, '');
+const CLOSING_TEMPLATES: ReadonlyArray<{
+  key: string;
+  label: string;
+  text: string;
+}> = [
+  {
+    key: 'standard',
+    label: 'Standard Überweisung',
+    text: 'Bitte überweisen Sie den Rechnungsbetrag unter Angabe der Rechnungsnummer {RECHNUNGSNUMMER} auf das unten angegebene Konto.\nDer Rechnungsbetrag ist bis zum {FAELLIGKEIT} fällig.'
+  },
+  {
+    key: 'rueckfragen',
+    label: 'Dank & Rückfragen',
+    text: 'Bitte überweisen Sie den Betrag bis zum {FAELLIGKEIT} unter Angabe der Rechnungsnummer {RECHNUNGSNUMMER} auf das unten angegebene Konto. Bei Rückfragen zur Abrechnung stehe ich Ihnen jederzeit gerne zur Verfügung.'
+  },
+  {
+    key: 'sammel_dank',
+    label: 'Sammelrechnung Dank',
+    text: 'Herzlichen Dank für die laufende Zusammenarbeit und Ihr Vertrauen! Bitte überweisen Sie den Gesamtbetrag unter Angabe der Rechnungsnummer {RECHNUNGSNUMMER} bis zum {FAELLIGKEIT}.'
+  },
+  {
+    key: 'bar_dank',
+    label: 'Bereits beglichen',
+    text: 'Der Rechnungsbetrag wurde bereits vollständig beglichen. Vielen Dank für Ihren Auftrag!'
+  },
+  {
+    key: 'keine',
+    label: 'Ohne Schlusstext',
+    text: 'KEINE'
   }
-  if (/^-?\d{1,3}(\.\d{3})+$/.test(trimmed) || (trimmed.match(/\./g) || []).length > 1) {
-    return trimmed.replace(/\./g, '').replace(/[^0-9]/g, '');
+];
+
+const TAX_NOTE_TEMPLATES: ReadonlyArray<{
+  key: string;
+  label: string;
+  text: string;
+}> = [
+  {
+    key: 'kleinunternehmer',
+    label: '§ 6 UStG Kleinunternehmer (Standard)',
+    text: TAX_EXEMPTION_CLAUSE
+  },
+  {
+    key: 'reverse_charge',
+    label: '§ 19 UStG Reverse Charge (Bauleistung)',
+    text: 'Übergang der Steuerschuld gem. § 19 Abs. 1a UStG 1994 (Reverse Charge – Bauleistungen)'
+  },
+  {
+    key: 'keine',
+    label: 'Hinweis ausblenden',
+    text: 'KEINE'
   }
-  return trimmed.replace(/[^0-9.]/g, '');
-}
+];
 
-function parsePositiveDecimal(raw: string): number {
-  const cleaned = normalizeGermanDecimalString(raw);
-  const parsed = parseFloat(cleaned);
-  return Number.isNaN(parsed) || parsed < 0 ? 0 : parsed;
-}
-
-function parseSignedDecimalInput(raw: string): number {
-  const trimmed = raw.trim();
-  if (!trimmed) return 0;
-  const isNeg = trimmed.startsWith('-');
-  const cleaned = normalizeGermanDecimalString(trimmed);
-  const parsed = parseFloat(cleaned);
-  if (Number.isNaN(parsed)) return 0;
-  return isNeg ? -parsed : parsed;
-}
-
-function getMonthLabelsFromIso(isoDate: string): { currentMonth: string; prevMonth: string } {
-  const match = isoDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  const now = new Date();
-  const year = match ? Number(match[1]) : now.getFullYear();
-  const monthIdx = match ? Number(match[2]) - 1 : now.getMonth();
-  const safeIdx = monthIdx >= 0 && monthIdx < 12 ? monthIdx : 0;
-
-  const prevDate = new Date(year, safeIdx - 1, 1);
-  return {
-    currentMonth: `${MONTH_NAMES_DE[safeIdx]} ${year}`,
-    prevMonth: `${MONTH_NAMES_DE[prevDate.getMonth()]} ${prevDate.getFullYear()}`
-  };
-}
+const PAUSCHAL_TITLE_PRESETS: ReadonlyArray<string> = [
+  'Garten- und Grünraumpflege pauschal lt. Vereinbarung',
+  'Pauschalabrechnung Grünraum- und Objektbetreuung',
+  'Saison- / Monatspauschale Gartenpflege',
+  'Heckenschnitt, Rasenpflege & Grünschnitt-Entsorgung pauschal',
+  'Winterdienst & Liegenschaftsbetreuung pauschal'
+];
 
 export const RechnungModal: React.FC = () => {
   const {
@@ -153,36 +498,125 @@ export const RechnungModal: React.FC = () => {
     setActiveModal,
     customers,
     properties,
-    invoices,
-    selectedCustomerId: contextCustomerId,
-    currentScreen,
     workRecords,
+    invoices,
+    selectedCustomerId,
+    setSelectedCustomerId,
+    selectedInvoiceId,
+    setSelectedInvoiceId,
     preselectedWorkRecordIds,
     setPreselectedWorkRecordIds,
-    createInvoiceFromRecords,
     updateWorkRecord,
     deleteWorkRecord,
-    setSelectedInvoiceId,
-    setSendingInvoiceId,
-    navigate
+    createInvoiceFromRecords,
+    updateInvoice,
+    navigate,
+    setSendingInvoiceId
   } = useApp();
 
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
-  const [autoRedirectedFromCustomerName, setAutoRedirectedFromCustomerName] = useState<string>('');
-  const [customerNumberStr, setCustomerNumberStr] = useState<string>('1001');
-  const [selectedRecordIds, setSelectedRecordIds] = useState<string[]>([]);
-  const [showAllOpenRecords, setShowAllOpenRecords] = useState<boolean>(false);
+  const isEditingExistingInvoice = activeModal === 'RECHNUNG_VOLL_BEARBEITEN';
+  const existingInvoiceToEdit = isEditingExistingInvoice
+    ? invoices.find((i) => i.id === selectedInvoiceId) || null
+    : null;
 
-  const [issueDate, setIssueDate] = useState<string>(() => getTodayLocalIso());
+  const isOpen =
+    activeModal === 'RECHNUNG_VORBEREITEN' ||
+    activeModal === 'PAUSCHALRECHNUNG_VORBEREITEN' ||
+    activeModal === 'SAMMELRECHNUNG_VORBEREITEN' ||
+    (isEditingExistingInvoice && Boolean(existingInvoiceToEdit));
+
+  const todayIso = getTodayLocalIso();
+  const [selectedRecordIds, setSelectedRecordIds] = useState<string[]>([]);
+  const [issueDate, setIssueDate] = useState<string>(todayIso);
+  const [customDueDateIso, setCustomDueDateIso] = useState<string>('');
   const [invoiceNumberStr, setInvoiceNumberStr] = useState<string>('');
   const [invoiceNumManuallyChanged, setInvoiceNumManuallyChanged] = useState<boolean>(false);
-
-  const [paymentChoice, setPaymentChoice] = useState<PaymentTermChoice>('14');
+  const [customerNumberStr, setCustomerNumberStr] = useState<string>('');
+  const [paymentChoice, setPaymentChoice] = useState<PaymentTermsChoice>('14');
   const [customServicePeriod, setCustomServicePeriod] = useState<string>('');
-  const [showPdfPreview, setShowPdfPreview] = useState(false);
-  const wasOpenRef = React.useRef(false);
 
-  // Direktes Bearbeiten einer offenen Arbeit durch Antippen in der Rechnungsvorbereitung
+  // Rechnungsart (SevDesk 3-Stufen-Modus: Einzelrechnung | Sammelrechnung | Pauschalrechnung)
+  const [invoiceTypeMode, setInvoiceTypeMode] = useState<InvoiceTypeMode>('standard');
+  const [sammelGroupMode, setSammelGroupMode] = useState<SammelGroupMode>('chronological');
+
+  // Textbausteine & Texte
+  const [customSubjectText, setCustomSubjectText] = useState<string>('');
+  const [customIntroText, setCustomIntroText] = useState<string>('');
+  const [activeIntroTemplate, setActiveIntroTemplate] = useState<string>('standard');
+  const [customPaymentTermsText, setCustomPaymentTermsText] = useState<string>('');
+  const [customClosingText, setCustomClosingText] = useState<string>('');
+  const [customTaxNoteText, setCustomTaxNoteText] = useState<string>(TAX_EXEMPTION_CLAUSE);
+  const [customFooterGreetingText, setCustomFooterGreetingText] = useState<string>(
+    `Mit freundlichen Grüßen\n${ISSUER_CONTACT_PERSON}`
+  );
+
+  // Eigene gespeicherte Textbausteine (localStorage)
+  const [savedSnippets, setSavedSnippets] = useState<SavedCustomSnippet[]>(() =>
+    loadSavedSnippets()
+  );
+  const [newSnippetLabel, setNewSnippetLabel] = useState<string>('');
+  const [savingSnippetCategory, setSavingSnippetCategory] = useState<
+    SavedCustomSnippet['category'] | null
+  >(null);
+
+  // Spezialfälle: Empfänger-Überschreibung & Belegkopf-Zusatzfelder
+  const [customRecipientName, setCustomRecipientName] = useState<string>('');
+  const [customRecipientAddition, setCustomRecipientAddition] = useState<string>('');
+  const [customRecipientStreet, setCustomRecipientStreet] = useState<string>('');
+  const [customRecipientZip, setCustomRecipientZip] = useState<string>('');
+  const [customRecipientCity, setCustomRecipientCity] = useState<string>('');
+  const [customRecipientCountry, setCustomRecipientCountry] = useState<string>('Österreich');
+  const [customContactPerson, setCustomContactPerson] = useState<string>(ISSUER_CONTACT_PERSON);
+  const [customReferenceText, setCustomReferenceText] = useState<string>('');
+
+  // Pauschalrechnung & Rechnungen zusammenfassen
+  const [pauschalAmountStr, setPauschalAmountStr] = useState<string>('');
+  const [pauschalDescription, setPauschalDescription] = useState<string>(
+    PAUSCHAL_TITLE_PRESETS[0]
+  );
+  const [pauschalAmountManuallyEdited, setPauschalAmountManuallyEdited] = useState<boolean>(false);
+  const [selectedMergeInvoiceIds, setSelectedMergeInvoiceIds] = useState<string[]>([]);
+  const [showAllInvoicesForMerge, setShowAllInvoicesForMerge] = useState<boolean>(false);
+  const [pauschalSectionOpen, setPauschalSectionOpen] = useState<boolean>(false);
+
+  // Positionstexte direkt überschreiben, umsortieren & zusätzliche freie Positionen
+  const [lineItemOverrides, setLineItemOverrides] = useState<
+    Record<string, Partial<InvoiceLineItem>>
+  >({});
+  const [customFreeItems, setCustomFreeItems] = useState<InvoiceLineItem[]>([]);
+  const [orderedItemIds, setOrderedItemIds] = useState<string[]>([]);
+  const [hiddenBaseItemIds, setHiddenBaseItemIds] = useState<string[]>([]);
+  const [activePositionCalc, setActivePositionCalc] = useState<
+    Record<string, { qty: string; unit: string; unitPrice: string }>
+  >({});
+
+  // Anfahrt, Pauschalen & Nachlass (% oder €)
+  const [flatTravelEuro, setFlatTravelEuro] = useState<number>(0);
+  const [travelHoursStr, setTravelHoursStr] = useState<string>('');
+  const [travelRateStr, setTravelRateStr] = useState<string>('50');
+  const [travelKmStr, setTravelKmStr] = useState<string>('');
+  const [travelKmRateStr, setTravelKmRateStr] = useState<string>('0,60');
+  const [disposalEnabled, setDisposalEnabled] = useState<boolean>(false);
+  const [disposalEuroStr, setDisposalEuroStr] = useState<string>('25');
+  const [smallMatEnabled, setSmallMatEnabled] = useState<boolean>(false);
+  const [smallMatEuroStr, setSmallMatEuroStr] = useState<string>('15');
+  const [discountMode, setDiscountMode] = useState<'percent' | 'euro'>('percent');
+  const [discountPercent, setDiscountPercent] = useState<number>(0);
+  const [discountEuroStr, setDiscountEuroStr] = useState<string>('');
+  const [discountLabelStr, setDiscountLabelStr] = useState<string>('Treuenachlass / Rabatt');
+
+  // Bereiche auf-/zuklappen
+  const [textOptionsOpen, setTextOptionsOpen] = useState<boolean>(false);
+  const [positionsEditorOpen, setPositionsEditorOpen] = useState<boolean>(false);
+  const [extrasOpen, setExtrasOpen] = useState<boolean>(false);
+  const [specialOptionsOpen, setSpecialOptionsOpen] = useState<boolean>(false);
+  const [showPdfPreview, setShowPdfPreview] = useState<boolean>(false);
+  const [showAllOpenRecords, setShowAllOpenRecords] = useState<boolean>(false);
+  const [autoRedirectedFromCustomerName, setAutoRedirectedFromCustomerName] = useState<
+    string | null
+  >(null);
+
+  // Direkt-Bearbeitung einer offenen Arbeitsaufzeichnung durch Antippen
   const [editingWorkId, setEditingWorkId] = useState<string | null>(null);
   const [editWorkTitle, setEditWorkTitle] = useState<string>('');
   const [editWorkDate, setEditWorkDate] = useState<string>('');
@@ -191,163 +625,311 @@ export const RechnungModal: React.FC = () => {
   const [editWorkAmountStr, setEditWorkAmountStr] = useState<string>('');
   const [editWorkAmountManual, setEditWorkAmountManual] = useState<boolean>(false);
 
-  // Pauschalherstellung & Zusammenfassen mehrerer Rechnungen
-  const [isPauschalMode, setIsPauschalMode] = useState<boolean>(false);
-  const [pauschalSectionOpen, setPauschalSectionOpen] = useState<boolean>(false);
-  const [selectedMergeInvoiceIds, setSelectedMergeInvoiceIds] = useState<string[]>([]);
-  const [showAllInvoicesForMerge, setShowAllInvoicesForMerge] = useState<boolean>(false);
-  const [pauschalDescription, setPauschalDescription] = useState<string>(
-    'Garten- & Grünraumpflege pauschal'
-  );
-  const [pauschalAmountStr, setPauschalAmountStr] = useState<string>('');
-  const [pauschalAmountManuallyEdited, setPauschalAmountManuallyEdited] = useState<boolean>(false);
+  const wasOpenRef = useRef(false);
+  const textSectionRef = useRef<HTMLDivElement | null>(null);
+  const positionsSectionRef = useRef<HTMLDivElement | null>(null);
+  const specialSectionRef = useRef<HTMLDivElement | null>(null);
 
-  // Erweiterte Auswahl & Direkt editierbarer Rechnungstext + Positionen
-  const [textOptionsOpen, setTextOptionsOpen] = useState<boolean>(false);
-  const [activeIntroTemplate, setActiveIntroTemplate] = useState<IntroTemplateKey>('standard');
-  const [customSubjectText, setCustomSubjectText] = useState<string>('');
-  const [customIntroText, setCustomIntroText] = useState<string>(DEFAULT_INVOICE_INTRO_TEXT);
-  const [customPaymentTermsText, setCustomPaymentTermsText] = useState<string>('');
-  const [customClosingText, setCustomClosingText] = useState<string>('');
+  const isPauschalMode = invoiceTypeMode === 'pauschal';
+  const isSammelMode = invoiceTypeMode === 'sammel';
 
-  const [positionsEditorOpen, setPositionsEditorOpen] = useState<boolean>(false);
-  const [lineItemOverrides, setLineItemOverrides] = useState<
-    Record<string, Partial<InvoiceLineItem>>
-  >({});
-  const [customFreeItems, setCustomFreeItems] = useState<InvoiceLineItem[]>([]);
+  const resolveCustomerDefaultNumber = (custId: string | null): string => {
+    if (!custId) return computeNextCustomerNumber(customers);
+    const cust = customers.find((c) => c.id === custId);
+    if (cust?.customer_number?.trim()) {
+      return cust.customer_number.trim();
+    }
+    return resolveCustomerNumber(custId, customers);
+  };
 
-  // Zusatzpositionen, Pauschalen & Nachlass
-  const [extrasOpen, setExtrasOpen] = useState(false);
-  const [flatTravelEuro, setFlatTravelEuro] = useState<number>(0);
-  const [travelHoursStr, setTravelHoursStr] = useState('');
-  const [travelRateStr, setTravelRateStr] = useState('50');
-  const [travelKmStr, setTravelKmStr] = useState('');
-  const [travelKmRateStr, setTravelKmRateStr] = useState('0,60');
+  const syncRecipientFieldsFromCustomer = (custId: string | null) => {
+    const cust = customers.find((c) => c.id === custId);
+    setCustomRecipientName(cust?.name || '');
+    setCustomRecipientAddition('');
+    setCustomRecipientStreet(cust?.street || '');
+    setCustomRecipientZip(cust?.zip || '');
+    setCustomRecipientCity(cust?.city || '');
+    setCustomRecipientCountry('Österreich');
+  };
 
-  const [disposalEnabled, setDisposalEnabled] = useState(false);
-  const [disposalEuroStr, setDisposalEuroStr] = useState('25');
+  const applyRecipientSelection = (
+    targetCustomerId: string | null,
+    resetRecordSelection: boolean
+  ) => {
+    if (!targetCustomerId) return;
+    const rawCustomer = customers.find((c) => c.id === targetCustomerId);
+    const divergent = getCustomerBillingRecipient(rawCustomer, customers);
+    const effectiveRecipient = divergent || rawCustomer;
+    const effectiveId = effectiveRecipient?.id || targetCustomerId;
 
-  const [smallMatEnabled, setSmallMatEnabled] = useState(false);
-  const [smallMatEuroStr, setSmallMatEuroStr] = useState('15');
+    if (divergent && rawCustomer && divergent.id !== rawCustomer.id) {
+      setAutoRedirectedFromCustomerName(rawCustomer.name);
+    } else {
+      setAutoRedirectedFromCustomerName(null);
+    }
 
-  const [discountPercent, setDiscountPercent] = useState<number>(0);
+    setSelectedCustomerId(effectiveId);
+    setCustomerNumberStr(resolveCustomerDefaultNumber(effectiveId));
+    syncRecipientFieldsFromCustomer(effectiveId);
+
+    const salutation = detectRecipientSalutation(
+      effectiveRecipient?.name || '',
+      effectiveRecipient
+    ).salutationLine;
+    setCustomIntroText((prev) => {
+      if (!prev.trim()) {
+        const tpl =
+          INTRO_TEMPLATES.find((t) => t.key === activeIntroTemplate) || INTRO_TEMPLATES[0];
+        return replaceIntroSalutation(tpl.text, salutation);
+      }
+      return replaceIntroSalutation(prev, salutation);
+    });
+
+    if (resetRecordSelection) {
+      const openForRecipient = workRecords
+        .filter(
+          (w) =>
+            getEffectiveBillingCustomerId(w, customers) === effectiveId &&
+            !w.settlement_id &&
+            !w.is_lcr
+        )
+        .map((w) => w.id);
+      setSelectedRecordIds(openForRecipient);
+      setEditingWorkId(null);
+    }
+  };
 
   useEffect(() => {
-    const isOpen =
-      activeModal === 'RECHNUNG_VORBEREITEN' || activeModal === 'PAUSCHALRECHNUNG_VORBEREITEN';
     if (isOpen && !wasOpenRef.current) {
-      wasOpenRef.current = true;
-      const startInPauschal = activeModal === 'PAUSCHALRECHNUNG_VORBEREITEN';
-      const todayIso = getTodayLocalIso();
-      let initialCustId = '';
+      void ensureHafnerLogoLoaded();
+      const today = getTodayLocalIso();
+      setSavedSnippets(loadSavedSnippets());
+      setSavingSnippetCategory(null);
+      setNewSnippetLabel('');
 
-      const preselectedValid = workRecords.filter(
-        (w) => preselectedWorkRecordIds.includes(w.id) && !w.settlement_id && !w.is_lcr
-      );
+      // FALL A: Bestehende Rechnung im vollen Baukasten bearbeiten
+      if (isEditingExistingInvoice && existingInvoiceToEdit) {
+        const inv = existingInvoiceToEdit;
+        const cust = customers.find((c) => c.id === inv.customer_id);
+        const boundIds = workRecords
+          .filter((w) => w.settlement_id === inv.id || inv.work_record_ids.includes(w.id))
+          .map((w) => w.id);
 
-      if (preselectedValid.length > 0) {
-        const firstCustId =
-          getEffectiveBillingCustomerId(preselectedValid[0], customers) ||
-          preselectedValid[0].customer_id ||
-          (customers[0]?.id ?? '');
-        const origWorkCust = customers.find((c) => c.id === preselectedValid[0].customer_id);
-        setAutoRedirectedFromCustomerName(
-          origWorkCust && origWorkCust.id !== firstCustId ? origWorkCust.name : ''
+        setSelectedCustomerId(inv.customer_id);
+        setSelectedRecordIds(boundIds);
+        setIssueDate(inv.issue_date || today);
+        setCustomDueDateIso(inv.due_date || addDaysIso(inv.issue_date || today, 14));
+        setInvoiceNumberStr(inv.invoice_number);
+        setInvoiceNumManuallyChanged(true);
+        setCustomerNumberStr(
+          inv.customer_number?.trim() || resolveCustomerDefaultNumber(inv.customer_id)
         );
-        const spansMultipleCustomers = preselectedValid.some(
-          (w) => getEffectiveBillingCustomerId(w, customers) !== firstCustId
-        );
 
-        initialCustId = firstCustId;
-        setSelectedCustomerId(firstCustId);
-        setShowAllOpenRecords(spansMultipleCustomers);
-        setSelectedRecordIds(preselectedValid.map((w) => w.id));
-      } else {
-        const ctxCust = customers.find((c) => c.id === contextCustomerId);
-        const redirectedRecipient = getCustomerBillingRecipient(ctxCust, customers);
-        let candidateCustId = redirectedRecipient
-          ? redirectedRecipient.id
-          : ctxCust
-            ? ctxCust.id
-            : '';
-
-        const openWorkForCandidate = candidateCustId
-          ? workRecords.filter(
-              (w) =>
-                getEffectiveBillingCustomerId(w, customers) === candidateCustId &&
-                !w.settlement_id &&
-                !w.is_lcr
+        const resolvedMode: InvoiceTypeMode =
+          inv.invoice_type ||
+          (inv.is_pauschal
+            ? 'pauschal'
+            : (inv.merged_invoice_ids && inv.merged_invoice_ids.length > 0) || boundIds.length > 1
+              ? 'sammel'
+              : 'standard');
+        setInvoiceTypeMode(resolvedMode);
+        setSammelGroupMode(inv.sammel_group_mode || 'chronological');
+        setPaymentChoice(inv.paid_in_cash ? 'cash' : '14');
+        setCustomServicePeriod(inv.service_period || '');
+        setCustomSubjectText(inv.subject_text || '');
+        setCustomIntroText(
+          inv.intro_text ||
+            replaceIntroSalutation(
+              INTRO_TEMPLATES[0].text,
+              detectRecipientSalutation(inv.billing_customer_name, cust).salutationLine
             )
-          : [];
+        );
+        setCustomPaymentTermsText(inv.payment_terms_text || '');
+        setCustomClosingText(inv.closing_text || '');
+        setCustomTaxNoteText(
+          inv.tax_note_text !== undefined ? inv.tax_note_text : TAX_EXEMPTION_CLAUSE
+        );
+        setCustomFooterGreetingText(
+          inv.footer_greeting_text || `Mit freundlichen Grüßen\n${ISSUER_CONTACT_PERSON}`
+        );
 
-        // Automatische Erkennung des Rechnungsempfängers: falls kein Kunde mit offenen Arbeiten vorgewählt ist, ersten Kunden mit offenen Arbeiten wählen
-        if (!candidateCustId || (openWorkForCandidate.length === 0 && currentScreen !== 'M03_KUNDEN')) {
-          const firstOpenRecord = workRecords.find((w) => !w.settlement_id && !w.is_lcr);
-          if (firstOpenRecord) {
-            candidateCustId =
-              getEffectiveBillingCustomerId(firstOpenRecord, customers) ||
-              firstOpenRecord.customer_id;
-          } else if (!candidateCustId) {
-            candidateCustId = customers[0]?.id ?? '';
-          }
+        setCustomRecipientName(inv.billing_customer_name || cust?.name || '');
+        setCustomRecipientAddition(inv.recipient_addition || '');
+        setCustomRecipientStreet(inv.recipient_street ?? cust?.street ?? '');
+        setCustomRecipientZip(inv.recipient_zip ?? cust?.zip ?? '');
+        setCustomRecipientCity(inv.recipient_city ?? cust?.city ?? '');
+        setCustomRecipientCountry(inv.recipient_country || 'Österreich');
+        setCustomContactPerson(inv.contact_person || ISSUER_CONTACT_PERSON);
+        setCustomReferenceText(inv.reference_text || '');
+
+        if (resolvedMode === 'pauschal') {
+          setPauschalAmountStr(
+            inv.total_amount.toLocaleString('de-DE', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2
+            })
+          );
+          setPauschalAmountManuallyEdited(true);
+          const firstDesc = inv.line_items?.[0]?.description || PAUSCHAL_TITLE_PRESETS[0];
+          setPauschalDescription(firstDesc);
+        } else {
+          setPauschalAmountStr('');
+          setPauschalAmountManuallyEdited(false);
         }
 
-        setAutoRedirectedFromCustomerName(
-          redirectedRecipient && ctxCust && redirectedRecipient.id === candidateCustId
-            ? ctxCust.name
-            : ''
-        );
+        // Übernehme bestehende Positionen in lineItemOverrides / customFreeItems
+        const nextOverrides: Record<string, Partial<InvoiceLineItem>> = {};
+        const nextFree: InvoiceLineItem[] = [];
+        const nextOrder: string[] = [];
+        for (const li of inv.line_items || []) {
+          nextOrder.push(li.id);
+          if (li.id.startsWith('free-')) {
+            nextFree.push(li);
+          } else {
+            nextOverrides[li.id] = {
+              description: li.description,
+              quantity_label: li.quantity_label,
+              unit_price_label: li.unit_price_label,
+              amount: li.amount
+            };
+          }
+        }
+        setLineItemOverrides(nextOverrides);
+        setCustomFreeItems(nextFree);
+        setOrderedItemIds(nextOrder);
+        setHiddenBaseItemIds([]);
+        setSelectedMergeInvoiceIds([]);
+        setFlatTravelEuro(0);
+        setTravelHoursStr('');
+        setTravelKmStr('');
+        setDisposalEnabled(false);
+        setSmallMatEnabled(false);
+        setDiscountPercent(0);
+        setDiscountEuroStr('');
+        setTextOptionsOpen(true);
+        setPositionsEditorOpen(true);
+        setSpecialOptionsOpen(false);
+        setShowPdfPreview(false);
+        wasOpenRef.current = true;
+        return;
+      }
 
-        initialCustId = candidateCustId;
-        setSelectedCustomerId(candidateCustId);
-        setShowAllOpenRecords(false);
+      // FALL B: Neue Einzelrechnung, Sammelrechnung oder Pauschalrechnung
+      const openInPauschalMode = activeModal === 'PAUSCHALRECHNUNG_VORBEREITEN';
+      const openInSammelMode = activeModal === 'SAMMELRECHNUNG_VORBEREITEN';
+      setIssueDate(today);
+      setCustomDueDateIso('');
+      const nextInv = computeNextInvoiceNumber(invoices, today);
+      setInvoiceNumberStr(nextInv.formatted);
+      setInvoiceNumManuallyChanged(false);
 
-        const initialAvailable = workRecords
-          .filter(
+      let initialCustId = selectedCustomerId;
+      const validPreselected = preselectedWorkRecordIds.filter((id) =>
+        workRecords.some((w) => w.id === id && !w.settlement_id && !w.is_lcr)
+      );
+
+      if (validPreselected.length > 0) {
+        const firstRec = workRecords.find((w) => w.id === validPreselected[0]);
+        if (firstRec) {
+          initialCustId = getEffectiveBillingCustomerId(firstRec, customers);
+        }
+      }
+
+      if (!initialCustId) {
+        const firstWithOpen = customers.find((c) =>
+          workRecords.some(
             (w) =>
-              getEffectiveBillingCustomerId(w, customers) === candidateCustId &&
+              getEffectiveBillingCustomerId(w, customers) === c.id &&
               !w.settlement_id &&
               !w.is_lcr
           )
-          .map((w) => w.id);
-        setSelectedRecordIds(initialAvailable);
+        );
+        initialCustId = firstWithOpen?.id || customers[0]?.id || null;
+      } else {
+        const rawCust = customers.find((c) => c.id === initialCustId);
+        const divergent = getCustomerBillingRecipient(rawCust, customers);
+        if (divergent) {
+          setAutoRedirectedFromCustomerName(rawCust?.name || null);
+          initialCustId = divergent.id;
+        } else {
+          setAutoRedirectedFromCustomerName(null);
+        }
       }
 
-      const initialCustObj = customers.find((c) => c.id === initialCustId);
-      const initialRecipientName = initialCustObj?.name || 'Kunde';
+      if (initialCustId && initialCustId !== selectedCustomerId) {
+        setSelectedCustomerId(initialCustId);
+      }
 
-      // Kundennummer direkt aus dem Kundenkonto übernehmen
-      setCustomerNumberStr(resolveCustomerNumber(initialCustId, customers));
-      setIssueDate(todayIso);
-      setInvoiceNumberStr(computeNextInvoiceNumber(invoices, todayIso).formatted);
-      setInvoiceNumManuallyChanged(false);
-      setPaymentChoice('14');
-      setCustomServicePeriod('');
-      setShowPdfPreview(false);
-      setEditingWorkId(null);
+      setCustomerNumberStr(resolveCustomerDefaultNumber(initialCustId));
+      syncRecipientFieldsFromCustomer(initialCustId);
 
-      setIsPauschalMode(startInPauschal);
-      setPauschalSectionOpen(startInPauschal);
-      setSelectedMergeInvoiceIds([]);
-      setShowAllInvoicesForMerge(false);
-      setPauschalDescription('Garten- & Grünraumpflege pauschal');
-      setPauschalAmountStr('');
-      setPauschalAmountManuallyEdited(false);
+      const initialRecipient = customers.find((c) => c.id === initialCustId);
+      const initialSalutation = detectRecipientSalutation(
+        initialRecipient?.name || '',
+        initialRecipient
+      ).salutationLine;
 
-      setTextOptionsOpen(false);
-      setActiveIntroTemplate(startInPauschal ? 'pauschal' : 'standard');
-      setCustomSubjectText('');
-      setCustomIntroText(
-        buildPersonalizedIntroText(initialRecipientName, startInPauschal, initialCustObj)
-      );
+      const openIdsForCustomer = initialCustId
+        ? workRecords
+            .filter(
+              (w) =>
+                getEffectiveBillingCustomerId(w, customers) === initialCustId &&
+                !w.settlement_id &&
+                !w.is_lcr
+            )
+            .map((w) => w.id)
+        : [];
+
+      const effectiveInitialRecordIds =
+        validPreselected.length > 0 ? validPreselected : openIdsForCustomer;
+
+      const initialMode: InvoiceTypeMode = openInPauschalMode
+        ? 'pauschal'
+        : openInSammelMode
+          ? 'sammel'
+          : 'standard';
+
+      setInvoiceTypeMode(initialMode);
+      setSammelGroupMode('chronological');
+
+      const initialTplKey =
+        initialMode === 'pauschal'
+          ? 'pauschal'
+          : initialMode === 'sammel'
+            ? 'sammel'
+            : 'standard';
+      setActiveIntroTemplate(initialTplKey);
+      const initialTpl =
+        INTRO_TEMPLATES.find((t) => t.key === initialTplKey) || INTRO_TEMPLATES[0];
+      setCustomIntroText(replaceIntroSalutation(initialTpl.text, initialSalutation));
+
+      if (initialMode === 'sammel') {
+        setCustomSubjectText(`Sammelrechnung Nr. ${nextInv.formatted}`);
+      } else if (initialMode === 'pauschal') {
+        setCustomSubjectText(`Pauschalrechnung Nr. ${nextInv.formatted}`);
+      } else {
+        setCustomSubjectText('');
+      }
+
       setCustomPaymentTermsText('');
       setCustomClosingText('');
-
-      setPositionsEditorOpen(false);
+      setCustomTaxNoteText(TAX_EXEMPTION_CLAUSE);
+      setCustomFooterGreetingText(`Mit freundlichen Grüßen\n${ISSUER_CONTACT_PERSON}`);
+      setCustomContactPerson(ISSUER_CONTACT_PERSON);
+      setCustomReferenceText('');
+      setPauschalAmountStr('');
+      setPauschalDescription(PAUSCHAL_TITLE_PRESETS[0]);
+      setPauschalAmountManuallyEdited(false);
+      setSelectedMergeInvoiceIds([]);
+      setShowAllInvoicesForMerge(false);
+      setPauschalSectionOpen(initialMode === 'pauschal' || initialMode === 'sammel');
       setLineItemOverrides({});
       setCustomFreeItems([]);
-
-      setExtrasOpen(false);
+      setOrderedItemIds([]);
+      setHiddenBaseItemIds([]);
+      setActivePositionCalc({});
+      setPaymentChoice('14');
+      setCustomServicePeriod('');
       setFlatTravelEuro(0);
       setTravelHoursStr('');
       setTravelRateStr('50');
@@ -357,414 +939,326 @@ export const RechnungModal: React.FC = () => {
       setDisposalEuroStr('25');
       setSmallMatEnabled(false);
       setSmallMatEuroStr('15');
+      setDiscountMode('percent');
       setDiscountPercent(0);
-    } else if (!isOpen && wasOpenRef.current) {
-      wasOpenRef.current = false;
+      setDiscountEuroStr('');
+      setDiscountLabelStr('Treuenachlass / Rabatt');
+      setTextOptionsOpen(false);
+      setPositionsEditorOpen(false);
+      setExtrasOpen(false);
+      setSpecialOptionsOpen(false);
+      setShowPdfPreview(false);
+      setShowAllOpenRecords(false);
       setEditingWorkId(null);
-      if (preselectedWorkRecordIds.length > 0) {
+
+      if (validPreselected.length > 0) {
+        setSelectedRecordIds(validPreselected);
         setPreselectedWorkRecordIds([]);
+      } else {
+        setSelectedRecordIds(openIdsForCustomer);
       }
     }
+    wasOpenRef.current = isOpen;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    isOpen,
     activeModal,
-    contextCustomerId,
-    currentScreen,
     customers,
-    invoices,
     workRecords,
+    invoices,
+    selectedCustomerId,
     preselectedWorkRecordIds,
+    setSelectedCustomerId,
     setPreselectedWorkRecordIds
   ]);
 
-  // Bestehende Rechnungen, die in eine Pauschalrechnung zusammengefasst werden können
-  const mergeableInvoices = useMemo(
-    () =>
-      invoices.filter(
-        (inv) =>
-          !inv.is_storno &&
-          inv.status !== 'cancelled' &&
-          (showAllInvoicesForMerge ||
-            inv.customer_id === selectedCustomerId ||
-            selectedMergeInvoiceIds.includes(inv.id))
-      ),
-    [invoices, selectedCustomerId, showAllInvoicesForMerge, selectedMergeInvoiceIds]
+  if (!isOpen) return null;
+
+  // Offene Arbeiten für den gewählten Rechnungsempfänger (inkl. Sub-Objekte)
+  const customerOpenRecords = workRecords.filter(
+    (w) =>
+      getEffectiveBillingCustomerId(w, customers) === selectedCustomerId &&
+      (!w.settlement_id ||
+        (isEditingExistingInvoice && existingInvoiceToEdit && w.settlement_id === existingInvoiceToEdit.id)) &&
+      !w.is_lcr
+  );
+  const allOpenNonLcrRecords = workRecords.filter(
+    (w) =>
+      (!w.settlement_id ||
+        (isEditingExistingInvoice && existingInvoiceToEdit && w.settlement_id === existingInvoiceToEdit.id)) &&
+      !w.is_lcr
+  );
+  const availableRecords = showAllOpenRecords ? allOpenNonLcrRecords : customerOpenRecords;
+  const totalOpenNonLcrCount = allOpenNonLcrRecords.length;
+
+  const selectedRecords = workRecords.filter((w) => selectedRecordIds.includes(w.id));
+  const selectedCustomer = customers.find((c) => c.id === selectedCustomerId);
+
+  // Bestehende Rechnungen, die in eine Sammel- oder Pauschalrechnung zusammengefasst werden können
+  const mergeableInvoices = invoices.filter(
+    (inv) =>
+      !inv.is_storno &&
+      inv.status !== 'cancelled' &&
+      (!existingInvoiceToEdit || inv.id !== existingInvoiceToEdit.id) &&
+      (showAllInvoicesForMerge || !selectedCustomerId || inv.customer_id === selectedCustomerId)
+  );
+  const selectedMergeInvoices = invoices.filter((inv) =>
+    selectedMergeInvoiceIds.includes(inv.id)
+  );
+  const mergedInvoiceRecords = workRecords.filter(
+    (w) =>
+      selectedMergeInvoices.some((inv) => inv.work_record_ids.includes(w.id)) ||
+      (w.settlement_id !== null && selectedMergeInvoiceIds.includes(w.settlement_id))
+  );
+  const allCombinedRecords = Array.from(
+    new Map([...selectedRecords, ...mergedInvoiceRecords].map((r) => [r.id, r])).values()
   );
 
-  const selectedMergeInvoices = useMemo(
-    () => mergeableInvoices.filter((inv) => selectedMergeInvoiceIds.includes(inv.id)),
-    [mergeableInvoices, selectedMergeInvoiceIds]
-  );
+  // Zusatzpositionen aus Anfahrt, Entsorgung & Kleinmaterial
+  const preDiscountExtraItems: InvoiceLineItem[] = [];
 
-  const invoicesForNextNumber = useMemo(
-    () =>
-      selectedMergeInvoiceIds.length > 0
-        ? invoices.filter((inv) => !selectedMergeInvoiceIds.includes(inv.id))
-        : invoices,
-    [invoices, selectedMergeInvoiceIds]
-  );
-
-  const autoNextInvoice = useMemo(
-    () => computeNextInvoiceNumber(invoicesForNextNumber, issueDate),
-    [invoicesForNextNumber, issueDate]
-  );
-
-  const handleIssueDateChange = (nextDate: string) => {
-    setIssueDate(nextDate);
-    if (!invoiceNumManuallyChanged && nextDate) {
-      setInvoiceNumberStr(computeNextInvoiceNumber(invoicesForNextNumber, nextDate).formatted);
-    }
-  };
-
-  const stepInvoiceNumber = (delta: number) => {
-    const current = invoiceNumberStr.trim() || autoNextInvoice.formatted;
-    const slashMatch = current.match(/^(.*?)(\d+)\/(\d{4})$/);
-    if (slashMatch) {
-      const prefix = slashMatch[1] || 'RE-';
-      const nextSeq = Math.max(1, parseInt(slashMatch[2], 10) + delta);
-      const yr = slashMatch[3];
-      const nextFormatted = `${prefix}${nextSeq}/${yr}`;
-      setInvoiceNumberStr(nextFormatted);
-      setInvoiceNumManuallyChanged(nextFormatted !== autoNextInvoice.formatted);
-      return;
-    }
-    const trailingMatch = current.match(/^(.*?)(\d+)$/);
-    if (trailingMatch) {
-      const prefix = trailingMatch[1];
-      const nextSeq = Math.max(1, parseInt(trailingMatch[2], 10) + delta);
-      const nextFormatted = `${prefix}${nextSeq}`;
-      setInvoiceNumberStr(nextFormatted);
-      setInvoiceNumManuallyChanged(nextFormatted !== autoNextInvoice.formatted);
-      return;
-    }
-    const fallbackSeq = Math.max(1, autoNextInvoice.seq + delta);
-    const nextFormatted = `RE-${fallbackSeq}/${autoNextInvoice.year}`;
-    setInvoiceNumberStr(nextFormatted);
-    setInvoiceNumManuallyChanged(nextFormatted !== autoNextInvoice.formatted);
-  };
-
-  const stepCustomerNumber = (delta: number) => {
-    const digitsMatch = customerNumberStr.trim().match(/^(.*?)(\d+)$/);
-    if (digitsMatch) {
-      const prefix = digitsMatch[1];
-      const nextVal = Math.max(1, parseInt(digitsMatch[2], 10) + delta);
-      setCustomerNumberStr(`${prefix}${nextVal}`);
-    } else {
-      const fallback = parseInt(resolveCustomerNumber(selectedCustomerId, customers), 10) || 1001;
-      setCustomerNumberStr(String(Math.max(1, fallback + delta)));
-    }
-  };
-
-  const effectiveInvoiceNumber = invoiceNumberStr.trim() || autoNextInvoice.formatted;
-
-  const isDuplicateInvoiceNumber = useMemo(
-    () =>
-      invoicesForNextNumber.some(
-        (inv) =>
-          !inv.is_storno &&
-          inv.status !== 'cancelled' &&
-          inv.invoice_number.trim().toLowerCase() === effectiveInvoiceNumber.toLowerCase()
-      ),
-    [invoicesForNextNumber, effectiveInvoiceNumber]
-  );
-
-  const totalOpenNonLcrCount = useMemo(
-    () => workRecords.filter((w) => !w.settlement_id && !w.is_lcr).length,
-    [workRecords]
-  );
-
-  // Ungebundene, abrechenbare Originalarbeiten (inkl. Sub-Objekten & Mehrfachauswahl) ohne L.C.R.
-  const availableRecords = useMemo(
-    () =>
-      workRecords.filter(
-        (w) =>
-          !w.settlement_id &&
-          !w.is_lcr &&
-          (showAllOpenRecords ||
-            getEffectiveBillingCustomerId(w, customers) === selectedCustomerId ||
-            selectedRecordIds.includes(w.id))
-      ),
-    [workRecords, customers, selectedCustomerId, showAllOpenRecords, selectedRecordIds]
-  );
-
-  const selectedRecords = useMemo(
-    () => availableRecords.filter((r) => selectedRecordIds.includes(r.id)),
-    [availableRecords, selectedRecordIds]
-  );
-
-  // Arbeitsaufzeichnungen, die bereits an ausgewählte zusammenzufassende Rechnungen gebunden sind
-  const recordsFromMergedInvoices = useMemo(() => {
-    if (selectedMergeInvoices.length === 0) return [];
-    const idSet = new Set<string>(selectedMergeInvoices.flatMap((inv) => inv.work_record_ids));
-    return workRecords.filter(
-      (w) =>
-        idSet.has(w.id) ||
-        (w.settlement_id !== null && selectedMergeInvoiceIds.includes(w.settlement_id))
-    );
-  }, [selectedMergeInvoices, selectedMergeInvoiceIds, workRecords]);
-
-  // Alle betroffenen Arbeitsaufzeichnungen (offene gewählte + jene aus zusammengefassten Rechnungen)
-  const allCombinedRecords = useMemo(() => {
-    const map = new Map<string, WorkRecord>();
-    for (const r of recordsFromMergedInvoices) map.set(r.id, r);
-    for (const r of selectedRecords) map.set(r.id, r);
-    return Array.from(map.values()).sort((a, b) => a.work_date.localeCompare(b.work_date));
-  }, [recordsFromMergedInvoices, selectedRecords]);
-
-  const positiveExtraItems = useMemo<InvoiceLineItem[]>(() => {
-    const items: InvoiceLineItem[] = [];
-
-    if (flatTravelEuro > 0) {
-      items.push({
-        id: 'extra-anfahrt-pauschal',
-        description: 'Anfahrtspauschale',
-        quantity_label: '1,00 Psch',
-        unit_price_label: formatEuro(flatTravelEuro),
-        amount: flatTravelEuro
-      });
-    }
-
-    const travelHours = parsePositiveDecimal(travelHoursStr);
-    const travelRate = parsePositiveDecimal(travelRateStr);
-    if (travelHours > 0) {
-      items.push({
-        id: 'extra-anfahrtszeit',
-        description: 'Anfahrtszeit',
-        quantity_label: `${formatQtyTwoDecimals(travelHours)} Std`,
-        unit_price_label: formatEuro(travelRate),
-        amount: Math.round(travelHours * travelRate * 100) / 100
-      });
-    }
-
-    const travelKm = parsePositiveDecimal(travelKmStr);
-    const kmRate = parsePositiveDecimal(travelKmRateStr);
-    if (travelKm > 0) {
-      items.push({
-        id: 'extra-fahrtkosten',
-        description: 'Fahrtkosten',
-        quantity_label: `${formatQtyNumber(travelKm)} km`,
-        unit_price_label: `${kmRate.toLocaleString('de-DE', {
-          minimumFractionDigits: 2,
-          maximumFractionDigits: 2
-        })} EUR`,
-        amount: Math.round(travelKm * kmRate * 100) / 100
-      });
-    }
-
-    if (disposalEnabled) {
-      const dispAmt = parsePositiveDecimal(disposalEuroStr);
-      if (dispAmt > 0) {
-        items.push({
-          id: 'extra-entsorgung',
-          description: 'Grünschnitt-Entsorgung & Abtransport',
-          quantity_label: '1,00 Psch',
-          unit_price_label: formatEuro(dispAmt),
-          amount: dispAmt
-        });
-      }
-    }
-
-    if (smallMatEnabled) {
-      const matAmt = parsePositiveDecimal(smallMatEuroStr);
-      if (matAmt > 0) {
-        items.push({
-          id: 'extra-kleinmaterial',
-          description: 'Klein- & Verbrauchsmaterial',
-          quantity_label: '1,00 Psch',
-          unit_price_label: formatEuro(matAmt),
-          amount: matAmt
-        });
-      }
-    }
-
-    return items;
-  }, [
-    flatTravelEuro,
-    travelHoursStr,
-    travelRateStr,
-    travelKmStr,
-    travelKmRateStr,
-    disposalEnabled,
-    disposalEuroStr,
-    smallMatEnabled,
-    smallMatEuroStr
-  ]);
-
-  // Referenz-Summe aus offenen Arbeiten + gewählten zusammenzufassenden Rechnungen
-  const calculatedReferenceSum = useMemo(() => {
-    const openItems = buildLineItemsFromRecords(selectedRecords, [], {
-      billingCustomerId: selectedCustomerId,
-      customers,
-      properties
+  if (flatTravelEuro > 0) {
+    preDiscountExtraItems.push({
+      id: 'li-extra-flat-travel',
+      description: 'Anfahrtspauschale',
+      quantity_label: '1,00 Psch',
+      unit_price_label: formatEuro(flatTravelEuro),
+      amount: flatTravelEuro
     });
-    const openSum = openItems.reduce((s, li) => s + li.amount, 0);
-    const mergedInvSum = selectedMergeInvoices.reduce((s, inv) => s + inv.total_amount, 0);
-    return Math.round((openSum + mergedInvSum) * 100) / 100;
-  }, [selectedRecords, selectedMergeInvoices, selectedCustomerId, customers, properties]);
+  }
 
-  // Wenn die Referenzsumme sich ändert und der Pauschalbetrag noch nicht manuell überschrieben wurde, automatisch synchronisieren
-  useEffect(() => {
-    if (!pauschalAmountManuallyEdited) {
-      if (calculatedReferenceSum > 0) {
-        setPauschalAmountStr(
-          calculatedReferenceSum.toLocaleString('de-DE', {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2
-          })
-        );
-      } else if (!pauschalAmountStr) {
-        setPauschalAmountStr('250,00');
-      }
-    }
-  }, [calculatedReferenceSum, pauschalAmountManuallyEdited, pauschalAmountStr]);
+  const travelHours = parseDecimalInput(travelHoursStr);
+  const travelRate = parseDecimalInput(travelRateStr);
+  if (travelHours > 0 && travelRate > 0) {
+    const amt = Math.round(travelHours * travelRate * 100) / 100;
+    preDiscountExtraItems.push({
+      id: 'li-extra-travel-hours',
+      description: 'An- und Abfahrtszeit',
+      quantity_label: `${formatQtyTwoDecimals(travelHours)} Std`,
+      unit_price_label: formatEuro(travelRate),
+      amount: amt
+    });
+  }
 
-  const baseLineItems = useMemo(() => {
-    let generated: InvoiceLineItem[] = [];
+  const travelKm = parseDecimalInput(travelKmStr);
+  const travelKmRate = parseDecimalInput(travelKmRateStr);
+  if (travelKm > 0 && travelKmRate > 0) {
+    const amt = Math.round(travelKm * travelKmRate * 100) / 100;
+    preDiscountExtraItems.push({
+      id: 'li-extra-travel-km',
+      description: 'Fahrtkosten / Kilometergeld',
+      quantity_label: `${formatQtyTwoDecimals(travelKm)} km`,
+      unit_price_label: formatEuro(travelKmRate),
+      amount: amt
+    });
+  }
 
-    if (isPauschalMode) {
-      const lumpAmount =
-        pauschalAmountStr.trim() !== ''
-          ? parseSignedDecimalInput(pauschalAmountStr)
-          : calculatedReferenceSum;
-      const desc = pauschalDescription.trim() || 'Garten- & Grünraumpflege pauschal';
-      generated = [
-        {
-          id: 'li-pauschal-main',
-          description: desc,
-          quantity_label: '1,00 Psch',
-          unit_price_label: formatEuro(lumpAmount),
-          amount: Math.round(lumpAmount * 100) / 100
-        },
-        ...positiveExtraItems
-      ];
-    } else {
-      // Standard-Modus: Einzelpositionen aus offenen Arbeiten (+ ggf. Positionen aus zusammengefassten Rechnungen)
-      const recordItems = buildLineItemsFromRecords(selectedRecords, [], {
-        billingCustomerId: selectedCustomerId,
+  const disposalEuro = parseDecimalInput(disposalEuroStr);
+  if (disposalEnabled && disposalEuro > 0) {
+    preDiscountExtraItems.push({
+      id: 'li-extra-disposal',
+      description: 'Grünschnitt-Abtransport & Entsorgung',
+      quantity_label: '1,00 Psch',
+      unit_price_label: formatEuro(disposalEuro),
+      amount: disposalEuro
+    });
+  }
+
+  const smallMatEuro = parseDecimalInput(smallMatEuroStr);
+  if (smallMatEnabled && smallMatEuro > 0) {
+    preDiscountExtraItems.push({
+      id: 'li-extra-small-mat',
+      description: 'Klein- und Verbrauchsmaterial',
+      quantity_label: '1,00 Psch',
+      unit_price_label: formatEuro(smallMatEuro),
+      amount: smallMatEuro
+    });
+  }
+
+  const rawWorkAndExtraItems = isSammelMode
+    ? buildSammelLineItemsFromRecords(allCombinedRecords, preDiscountExtraItems, sammelGroupMode, {
+        billingCustomerId: selectedCustomerId || undefined,
+        customers,
+        properties
+      })
+    : buildLineItemsFromRecords(allCombinedRecords, preDiscountExtraItems, {
+        billingCustomerId: selectedCustomerId || undefined,
         customers,
         properties
       });
-      const mergedItems: InvoiceLineItem[] = selectedMergeInvoices.flatMap((inv) =>
-        inv.line_items && inv.line_items.length > 0
-          ? inv.line_items.map((li, idx) => ({
-              ...li,
-              id: `merged-${inv.id}-${idx}`
-            }))
-          : [
-              {
-                id: `merged-${inv.id}-0`,
-                description: `Leistungen lt. ${inv.invoice_number} (${formatDateDE(inv.issue_date)})`,
-                quantity_label: '1,00 Psch',
-                unit_price_label: formatEuro(inv.total_amount),
-                amount: inv.total_amount
-              }
-            ]
-      );
-      generated = [...mergedItems, ...recordItems, ...positiveExtraItems];
-    }
 
-    return [...generated, ...customFreeItems].map((item) => {
-      const ov = lineItemOverrides[item.id];
-      if (!ov) return item;
-      return {
-        ...item,
-        description: ov.description !== undefined ? ov.description : item.description,
-        quantity_label: ov.quantity_label !== undefined ? ov.quantity_label : item.quantity_label,
-        unit_price_label:
-          ov.unit_price_label !== undefined ? ov.unit_price_label : item.unit_price_label,
-        amount: ov.amount !== undefined ? ov.amount : item.amount
-      };
-    });
-  }, [
-    isPauschalMode,
-    pauschalAmountStr,
-    calculatedReferenceSum,
-    pauschalDescription,
-    positiveExtraItems,
-    selectedRecords,
-    selectedCustomerId,
-    customers,
-    properties,
-    selectedMergeInvoices,
-    customFreeItems,
-    lineItemOverrides
-  ]);
-
-  const baseSubtotal = useMemo(
-    () => Math.round(baseLineItems.reduce((sum, li) => sum + li.amount, 0) * 100) / 100,
-    [baseLineItems]
+  const visibleRawItems = rawWorkAndExtraItems.filter(
+    (item) => !hiddenBaseItemIds.includes(item.id)
   );
+  const rawWorkSubtotal =
+    Math.round(visibleRawItems.reduce((s, item) => s + item.amount, 0) * 100) / 100;
+  const mergedInvoicesTotal =
+    Math.round(selectedMergeInvoices.reduce((s, inv) => s + inv.total_amount, 0) * 100) / 100;
+  const selectedOpenWorkSum =
+    Math.round(selectedRecords.reduce((s, r) => s + (r.accounting_amount || 0), 0) * 100) / 100;
+  const calculatedReferenceSum =
+    selectedMergeInvoices.length > 0
+      ? Math.round((mergedInvoicesTotal + selectedOpenWorkSum) * 100) / 100
+      : rawWorkSubtotal;
 
-  const discountItem = useMemo<InvoiceLineItem | null>(() => {
-    if (discountPercent <= 0 || baseSubtotal <= 0) return null;
-    const discountAmt = -Math.round(baseSubtotal * (discountPercent / 100) * 100) / 100;
-    if (discountAmt === 0) return null;
-    return {
-      id: 'extra-nachlass',
-      description: `Nachlass (${discountPercent} %)`,
+  const parsedPauschalAmount = parseDecimalInput(pauschalAmountStr);
+  const effectivePauschalBaseAmount =
+    pauschalAmountStr.trim() !== '' ? parsedPauschalAmount : calculatedReferenceSum;
+
+  const unOrderedBaseItems: InvoiceLineItem[] = isPauschalMode
+    ? [
+        {
+          id: 'li-pauschal-main',
+          description:
+            pauschalDescription.trim() ||
+            'Garten- und Grünraumpflege pauschal lt. Vereinbarung',
+          quantity_label: '1,00 Psch',
+          unit_price_label: formatEuro(effectivePauschalBaseAmount),
+          amount: effectivePauschalBaseAmount
+        },
+        ...preDiscountExtraItems.filter((item) => !hiddenBaseItemIds.includes(item.id)),
+        ...customFreeItems
+      ].map((item) => {
+        const ov = lineItemOverrides[item.id];
+        return ov ? { ...item, ...ov } : item;
+      })
+    : [...visibleRawItems, ...customFreeItems].map((item) => {
+        const ov = lineItemOverrides[item.id];
+        return ov ? { ...item, ...ov } : item;
+      });
+
+  // Sortierung gemäß orderedItemIds (falls Positionen vom Nutzer verschoben wurden)
+  const baseLineItems: InvoiceLineItem[] = [...unOrderedBaseItems].sort((a, b) => {
+    const idxA = orderedItemIds.indexOf(a.id);
+    const idxB = orderedItemIds.indexOf(b.id);
+    if (idxA === -1 && idxB === -1) return 0;
+    if (idxA === -1) return 1;
+    if (idxB === -1) return -1;
+    return idxA - idxB;
+  });
+
+  const subtotalBeforeDiscount =
+    Math.round(baseLineItems.reduce((s, item) => s + item.amount, 0) * 100) / 100;
+
+  // Rabatt / Nachlass (% oder €)
+  const extraItems: InvoiceLineItem[] = [...preDiscountExtraItems];
+  let discountItem: InvoiceLineItem | null = null;
+  if (discountMode === 'percent' && discountPercent > 0 && subtotalBeforeDiscount > 0) {
+    const discAmt = -Math.round(subtotalBeforeDiscount * (discountPercent / 100) * 100) / 100;
+    discountItem = {
+      id: 'li-discount-pct',
+      description: `${discountLabelStr.trim() || 'Nachlass'} (${discountPercent} %)`,
       quantity_label: '1,00 Psch',
-      unit_price_label: formatEuro(discountAmt),
-      amount: discountAmt
+      unit_price_label: formatEuro(discAmt),
+      amount: discAmt
     };
-  }, [discountPercent, baseSubtotal]);
+    extraItems.push(discountItem);
+  } else if (discountMode === 'euro') {
+    const discEuro = parseDecimalInput(discountEuroStr);
+    if (discEuro > 0) {
+      const discAmt = -Math.round(discEuro * 100) / 100;
+      discountItem = {
+        id: 'li-discount-eur',
+        description: discountLabelStr.trim() || 'Pauschalnachlass / Rabatt',
+        quantity_label: '1,00 Psch',
+        unit_price_label: formatEuro(discAmt),
+        amount: discAmt
+      };
+      extraItems.push(discountItem);
+    }
+  }
 
-  const allExtraItems = useMemo<InvoiceLineItem[]>(
-    () => (discountItem ? [...positiveExtraItems, discountItem] : positiveExtraItems),
-    [positiveExtraItems, discountItem]
+  const draftLineItems: InvoiceLineItem[] = discountItem
+    ? [...baseLineItems, discountItem]
+    : baseLineItems;
+
+  const totalAmount =
+    Math.round(draftLineItems.reduce((s, item) => s + item.amount, 0) * 100) / 100;
+
+  const activeExtraCount =
+    preDiscountExtraItems.length + (discountItem ? 1 : 0) + customFreeItems.length;
+  const extraDeltaSum =
+    Math.round(
+      (preDiscountExtraItems.reduce((s, i) => s + i.amount, 0) +
+        customFreeItems.reduce((s, i) => s + i.amount, 0) +
+        (discountItem ? discountItem.amount : 0)) *
+        100
+    ) / 100;
+
+  // Automatische nächste Rechnungsnummer und Duplikat-Prüfung
+  const autoNextInvoice = computeNextInvoiceNumber(
+    selectedMergeInvoiceIds.length > 0
+      ? invoices.filter((i) => !selectedMergeInvoiceIds.includes(i.id))
+      : invoices,
+    issueDate
+  );
+  const effectiveInvoiceNumber = invoiceNumberStr.trim() || autoNextInvoice.formatted;
+  const isDuplicateInvoiceNumber = invoices.some(
+    (i) =>
+      !i.is_storno &&
+      (!existingInvoiceToEdit || i.id !== existingInvoiceToEdit.id) &&
+      !selectedMergeInvoiceIds.includes(i.id) &&
+      i.invoice_number.trim().toLowerCase() === effectiveInvoiceNumber.toLowerCase()
   );
 
-  const draftLineItems = useMemo<InvoiceLineItem[]>(
-    () => (discountItem ? [...baseLineItems, discountItem] : baseLineItems),
-    [baseLineItems, discountItem]
-  );
+  // Zahlungsziel & Fälligkeitsdatum
+  const activePaymentTpl =
+    PAYMENT_TERMS_TEMPLATES.find((t) => t.key === paymentChoice) || PAYMENT_TERMS_TEMPLATES[0];
+  const isPaidInCash = activePaymentTpl.isCash;
+  const dueDays = activePaymentTpl.dueDays;
+  const dueIso = customDueDateIso.trim() || addDaysIso(issueDate, dueDays);
+  const autoPaymentTermsClause = activePaymentTpl.text;
+  const effectivePaymentTermsText = customPaymentTermsText.trim() || autoPaymentTermsClause;
 
-  const totalAmount = useMemo(
-    () => Math.round(draftLineItems.reduce((sum, li) => sum + li.amount, 0) * 100) / 100,
-    [draftLineItems]
-  );
-
-  const autoServicePeriod = useMemo(
-    () => computeServicePeriod(allCombinedRecords, issueDate),
-    [allCombinedRecords, issueDate]
-  );
-
-  const { currentMonth: currentMonthLabel, prevMonth: prevMonthLabel } = useMemo(
-    () => getMonthLabelsFromIso(issueDate),
-    [issueDate]
-  );
-
-  const issueDateFormatted = formatDateDE(issueDate);
+  // Leistungszeitraum: Auto + Schnellwahl-Presets
+  const autoServicePeriod = computeServicePeriod(allCombinedRecords, issueDate);
   const effectiveServicePeriod = customServicePeriod.trim() || autoServicePeriod;
-  const selectedCustomer = customers.find((c) => c.id === selectedCustomerId);
-  const detectedSalutation = useMemo(
-    () => detectRecipientSalutation(selectedCustomer?.name || 'Kunde', selectedCustomer),
-    [selectedCustomer]
-  );
-  const sanitizedCustomIntroText = useMemo(
-    () =>
-      sanitizeIntroTextSalutation(
-        customIntroText,
-        selectedCustomer?.name || 'Kunde',
-        selectedCustomer
-      ),
-    [customIntroText, selectedCustomer]
-  );
-  const currentIntroFirstLine = useMemo(() => {
-    const first = (sanitizedCustomIntroText || '').trim().split(/\r?\n/)[0]?.trim() || '';
-    return first;
-  }, [sanitizedCustomIntroText]);
-
-  const isPaidInCash = paymentChoice === 'cash';
-  const dueDays = isPaidInCash ? 0 : parseInt(paymentChoice, 10);
-  const dueIso = addDaysIso(issueDate, dueDays);
-  const autoPaymentTermsClause = buildPaymentTermsClause(dueDays, isPaidInCash);
-  const effectivePaymentTerms = customPaymentTermsText.trim() || autoPaymentTermsClause;
+  const issueDateFormatted = formatDateDE(issueDate);
+  const issueDateObj = (() => {
+    const m = issueDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date();
+  })();
+  const currentMonthLabel = issueDateObj.toLocaleDateString('de-DE', {
+    month: 'long',
+    year: 'numeric'
+  });
+  const prevMonthDate = new Date(issueDateObj.getFullYear(), issueDateObj.getMonth() - 1, 1);
+  const prevMonthLabel = prevMonthDate.toLocaleDateString('de-DE', {
+    month: 'long',
+    year: 'numeric'
+  });
 
   const effectiveCustomerNumber =
-    customerNumberStr.trim() || resolveCustomerNumber(selectedCustomerId, customers);
+    customerNumberStr.trim() || resolveCustomerDefaultNumber(selectedCustomerId);
 
-  const defaultSubjectPlaceholder = isPauschalMode
-    ? `Pauschalrechnung Nr. ${effectiveInvoiceNumber}`
-    : `Rechnungs Nr. ${effectiveInvoiceNumber}`;
+  const effectiveRecipientName =
+    customRecipientName.trim() || selectedCustomer?.name || 'Kunde';
+
+  // Platzhalter-Auflösung für Textbausteine ({RECHNUNGSNUMMER}, {ZEITRAUM}, {MONAT}, {KUNDENNAME}, {KUNDENNUMMER}, {FAELLIGKEIT}, {GESAMTBETRAG})
+  const resolvePlaceholders = (rawText: string): string => {
+    if (!rawText) return rawText;
+    return rawText
+      .replace(/\{RECHNUNGSNUMMER\}|\{RE\}/g, effectiveInvoiceNumber)
+      .replace(/\{ZEITRAUM\}/g, effectiveServicePeriod)
+      .replace(/\{MONAT\}/g, currentMonthLabel)
+      .replace(/\{KUNDENNAME\}/g, effectiveRecipientName)
+      .replace(/\{KUNDENNUMMER\}/g, effectiveCustomerNumber)
+      .replace(/\{FAELLIGKEIT\}/g, formatDateDE(dueIso))
+      .replace(/\{GESAMTBETRAG\}/g, formatEuro(totalAmount));
+  };
+
+  // Automatische Anrede-Erkennung aus Empfängername
+  const detectedSalutation = detectRecipientSalutation(
+    effectiveRecipientName,
+    selectedCustomer
+  );
+  const currentIntroFirstLine = (customIntroText.split(/\r?\n/)[0] || '').trim();
+
+  const defaultSubjectPlaceholder = isSammelMode
+    ? `Sammelrechnung Nr. ${effectiveInvoiceNumber}`
+    : isPauschalMode
+      ? `Pauschalrechnung Nr. ${effectiveInvoiceNumber}`
+      : `Rechnungs Nr. ${effectiveInvoiceNumber}`;
 
   const previewData: ResolvedInvoiceData = {
     invoiceNumber: effectiveInvoiceNumber,
@@ -773,122 +1267,376 @@ export const RechnungModal: React.FC = () => {
     dueDateIso: dueIso,
     dueDateFormatted: formatDateDE(dueIso),
     customerNumber: effectiveCustomerNumber,
-    contactPerson: ISSUER_CONTACT_PERSON,
-    recipientName: selectedCustomer?.name || 'Kunde',
-    recipientStreet: selectedCustomer?.street || '',
-    recipientZip: selectedCustomer?.zip || '',
-    recipientCity: selectedCustomer?.city || '',
-    recipientCountry: 'Österreich',
+    contactPerson: customContactPerson.trim() || ISSUER_CONTACT_PERSON,
+    referenceText: customReferenceText.trim() || undefined,
+    recipientName: effectiveRecipientName,
+    recipientAddition: customRecipientAddition.trim() || undefined,
+    recipientStreet: customRecipientStreet,
+    recipientZip: customRecipientZip,
+    recipientCity: customRecipientCity,
+    recipientCountry: customRecipientCountry.trim() || 'Österreich',
     servicePeriod: effectiveServicePeriod,
-    subjectText: customSubjectText.trim() || undefined,
-    introText: sanitizedCustomIntroText.trim() || undefined,
-    closingText: customClosingText.trim() || undefined,
+    subjectText: resolvePlaceholders(customSubjectText.trim()) || undefined,
+    introText: resolvePlaceholders(customIntroText.trim()) || undefined,
+    closingText: resolvePlaceholders(customClosingText.trim()) || undefined,
+    taxNoteText: customTaxNoteText,
+    footerGreetingText: customFooterGreetingText.trim() || undefined,
+    invoiceType: invoiceTypeMode,
+    sammelGroupMode: isSammelMode ? sammelGroupMode : undefined,
     isPauschal: isPauschalMode,
     lineItems: draftLineItems,
     totalAmount,
     isStorno: false,
     stornoReason: null,
-    paymentTermsText: effectivePaymentTerms,
+    paymentTermsText: resolvePlaceholders(effectivePaymentTermsText),
     isPaidInCash
   };
 
-  if (
-    activeModal !== 'RECHNUNG_VORBEREITEN' &&
-    activeModal !== 'PAUSCHALRECHNUNG_VORBEREITEN'
-  ) {
-    return null;
-  }
-
-  const canIssue = selectedCustomerId !== '' && draftLineItems.length > 0;
-  const todayIso = getTodayLocalIso();
-
-  const applyRecipientSelection = (rawNextCustId: string, updateRecords = true) => {
-    const rawCust = customers.find((c) => c.id === rawNextCustId);
-    const redirected = getCustomerBillingRecipient(rawCust, customers);
-    const effectiveCust = redirected || rawCust;
-    const effectiveId = effectiveCust?.id || rawNextCustId;
-
-    setAutoRedirectedFromCustomerName(
-      redirected && rawCust && redirected.id !== rawCust.id ? rawCust.name : ''
+  const toggleRecord = (id: string) => {
+    setSelectedRecordIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
     );
-    setSelectedCustomerId(effectiveId);
-    setCustomerNumberStr(resolveCustomerNumber(effectiveId, customers));
-    const nextSalutation = detectRecipientSalutation(
-      effectiveCust?.name || 'Kunde',
-      effectiveCust
-    ).salutationLine;
-    setCustomIntroText((prev) => replaceIntroSalutation(prev, nextSalutation));
+  };
 
-    if (updateRecords) {
-      setSelectedMergeInvoiceIds([]);
-      const nextRecs = workRecords
-        .filter(
-          (w) =>
-            getEffectiveBillingCustomerId(w, customers) === effectiveId &&
-            !w.settlement_id &&
-            !w.is_lcr
-        )
-        .map((w) => w.id);
-      setSelectedRecordIds(nextRecs);
+  const handleSelectAll = () => {
+    const allIds = availableRecords.map((r) => r.id);
+    if (selectedRecordIds.length === allIds.length) {
+      setSelectedRecordIds([]);
+    } else {
+      setSelectedRecordIds(allIds);
     }
   };
 
-  const toggleRecord = (id: string) => {
-    const nextIds = selectedRecordIds.includes(id)
-      ? selectedRecordIds.filter((r) => r !== id)
-      : [...selectedRecordIds, id];
-    setSelectedRecordIds(nextIds);
+  const handleSelectByPeriodPreset = (preset: 'all' | 'cur_month' | 'prev_month' | 'all_objects') => {
+    if (preset === 'all_objects') {
+      const nextShowAll = !showAllOpenRecords;
+      setShowAllOpenRecords(nextShowAll);
+      const pool = nextShowAll ? allOpenNonLcrRecords : customerOpenRecords;
+      setSelectedRecordIds(pool.map((r) => r.id));
+      return;
+    }
+    const pool = showAllOpenRecords ? allOpenNonLcrRecords : customerOpenRecords;
+    if (preset === 'all') {
+      setSelectedRecordIds(pool.map((r) => r.id));
+      setCustomServicePeriod('');
+      return;
+    }
+    const targetYear =
+      preset === 'cur_month' ? issueDateObj.getFullYear() : prevMonthDate.getFullYear();
+    const targetMonth =
+      preset === 'cur_month' ? issueDateObj.getMonth() + 1 : prevMonthDate.getMonth() + 1;
+    const prefix = `${targetYear}-${String(targetMonth).padStart(2, '0')}`;
+    const matching = pool.filter((r) => r.work_date.startsWith(prefix)).map((r) => r.id);
+    setSelectedRecordIds(matching);
+    setCustomServicePeriod(preset === 'cur_month' ? currentMonthLabel : prevMonthLabel);
+  };
 
-    // Automatische Empfänger-Erkennung aus gewählten Arbeiten
-    if (nextIds.length > 0) {
-      const chosenRecs = workRecords.filter((w) => nextIds.includes(w.id));
-      const billingIds = Array.from(
-        new Set(chosenRecs.map((w) => getEffectiveBillingCustomerId(w, customers)))
-      ).filter(Boolean);
-      if (billingIds.length === 1 && billingIds[0] !== selectedCustomerId) {
-        applyRecipientSelection(billingIds[0], false);
+  const handleSwitchInvoiceTypeMode = (nextMode: InvoiceTypeMode) => {
+    setInvoiceTypeMode(nextMode);
+    const currentSalutation = currentIntroFirstLine || detectedSalutation.salutationLine;
+
+    if (nextMode === 'pauschal') {
+      setPauschalSectionOpen(true);
+      if (!pauschalAmountManuallyEdited || !pauschalAmountStr.trim()) {
+        const refVal = calculatedReferenceSum > 0 ? calculatedReferenceSum : 250;
+        setPauschalAmountStr(
+          refVal.toLocaleString('de-DE', {
+            minimumFractionDigits: 2,
+            maximumFractionDigits: 2
+          })
+        );
+      }
+      setActiveIntroTemplate('pauschal');
+      const pauschalTpl = INTRO_TEMPLATES.find((t) => t.key === 'pauschal') || INTRO_TEMPLATES[0];
+      setCustomIntroText(replaceIntroSalutation(pauschalTpl.text, currentSalutation));
+      if (
+        !customSubjectText.trim() ||
+        customSubjectText.startsWith('Rechnungs Nr.') ||
+        customSubjectText.startsWith('Sammelrechnung')
+      ) {
+        setCustomSubjectText(`Pauschalrechnung Nr. ${effectiveInvoiceNumber}`);
+      }
+    } else if (nextMode === 'sammel') {
+      setPauschalSectionOpen(true);
+      setActiveIntroTemplate('sammel');
+      const sammelTpl = INTRO_TEMPLATES.find((t) => t.key === 'sammel') || INTRO_TEMPLATES[1];
+      setCustomIntroText(replaceIntroSalutation(sammelTpl.text, currentSalutation));
+      if (
+        !customSubjectText.trim() ||
+        customSubjectText.startsWith('Rechnungs Nr.') ||
+        customSubjectText.startsWith('Pauschalrechnung')
+      ) {
+        setCustomSubjectText(`Sammelrechnung Nr. ${effectiveInvoiceNumber} – {ZEITRAUM}`);
+      }
+    } else {
+      setActiveIntroTemplate('standard');
+      const stdTpl = INTRO_TEMPLATES[0];
+      setCustomIntroText(replaceIntroSalutation(stdTpl.text, currentSalutation));
+      if (
+        customSubjectText.startsWith('Sammelrechnung') ||
+        customSubjectText.startsWith('Pauschalrechnung')
+      ) {
+        setCustomSubjectText('');
       }
     }
   };
 
   const toggleMergeInvoice = (invId: string) => {
-    setSelectedMergeInvoiceIds((prev) =>
-      prev.includes(invId) ? prev.filter((id) => id !== invId) : [...prev, invId]
-    );
+    setSelectedMergeInvoiceIds((prev) => {
+      const exists = prev.includes(invId);
+      const next = exists ? prev.filter((id) => id !== invId) : [...prev, invId];
+      if (!pauschalAmountManuallyEdited && isPauschalMode) {
+        const nextMerged = invoices.filter((i) => next.includes(i.id));
+        const nextMergedSum = nextMerged.reduce((s, i) => s + i.total_amount, 0);
+        const combinedSum = Math.round((nextMergedSum + selectedOpenWorkSum) * 100) / 100;
+        if (combinedSum > 0) {
+          setPauschalAmountStr(
+            combinedSum.toLocaleString('de-DE', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2
+            })
+          );
+        }
+      }
+      return next;
+    });
   };
 
-  const handleSelectAll = () => {
-    if (selectedRecordIds.length === availableRecords.length) {
-      setSelectedRecordIds([]);
+  const handleGeneratePauschalSummaryDescription = () => {
+    const titles = Array.from(
+      new Set(allCombinedRecords.map((r) => r.title.trim()).filter(Boolean))
+    );
+    if (titles.length > 0) {
+      setPauschalDescription(`${titles.join(', ')} – Pauschalabrechnung lt. Vereinbarung`);
     } else {
-      setSelectedRecordIds(availableRecords.map((r) => r.id));
+      setPauschalDescription(PAUSCHAL_TITLE_PRESETS[0]);
     }
   };
 
-  // Öffnet den Direkt-Editor für eine offene Arbeit direkt in der Rechnungs-Vorbereitung
+  const handleUpdateLineItemOverride = (
+    itemId: string,
+    patch: Partial<InvoiceLineItem>
+  ) => {
+    if (itemId.startsWith('free-')) {
+      setCustomFreeItems((prev) =>
+        prev.map((fi) => (fi.id === itemId ? { ...fi, ...patch } : fi))
+      );
+      return;
+    }
+    setLineItemOverrides((prev) => ({
+      ...prev,
+      [itemId]: {
+        ...(prev[itemId] || {}),
+        ...patch
+      }
+    }));
+  };
+
+  const handlePositionQtyOrPriceCalc = (
+    item: InvoiceLineItem,
+    nextQtyStr: string,
+    nextUnit: string,
+    nextPriceStr: string
+  ) => {
+    setActivePositionCalc((prev) => ({
+      ...prev,
+      [item.id]: {
+        qty: nextQtyStr,
+        unit: nextUnit,
+        unitPrice: nextPriceStr
+      }
+    }));
+    const qty = parseDecimalInput(nextQtyStr);
+    const price = parseSignedDecimalInput(nextPriceStr);
+    const total = Math.round(qty * price * 100) / 100;
+    handleUpdateLineItemOverride(item.id, {
+      quantity_label: `${formatQtyTwoDecimals(qty)} ${nextUnit}`,
+      unit_price_label: formatEuro(price),
+      amount: total
+    });
+  };
+
+  const getPositionCalcState = (
+    item: InvoiceLineItem
+  ): { qty: string; unit: string; unitPrice: string } => {
+    if (activePositionCalc[item.id]) {
+      return activePositionCalc[item.id];
+    }
+    const qMatch = item.quantity_label.trim().match(/^([0-9.,]+)\s*(.*)$/);
+    const qty = qMatch ? qMatch[1] : '1,00';
+    const unit = qMatch && qMatch[2] ? qMatch[2].trim() : 'Psch';
+    const pMatch = item.unit_price_label.trim().match(/^(-?[0-9.,]+)/);
+    const unitPrice = pMatch
+      ? pMatch[1]
+      : item.amount.toLocaleString('de-DE', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2
+        });
+    return { qty, unit, unitPrice };
+  };
+
+  const handleAddFreeLineItem = (template?: {
+    description: string;
+    unit: string;
+    defaultQty: number;
+    defaultPrice: number;
+  }) => {
+    const newId = `free-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const qty = template?.defaultQty ?? 1;
+    const unit = template?.unit ?? 'Psch';
+    const price = template?.defaultPrice ?? 0;
+    const amount = Math.round(qty * price * 100) / 100;
+
+    setCustomFreeItems((prev) => [
+      ...prev,
+      {
+        id: newId,
+        description: template?.description || 'Zusatzleistung Grünraumpflege',
+        quantity_label: `${formatQtyTwoDecimals(qty)} ${unit}`,
+        unit_price_label: formatEuro(price),
+        amount
+      }
+    ]);
+    setOrderedItemIds((prev) => [...prev, newId]);
+    setPositionsEditorOpen(true);
+  };
+
+  const handleDuplicateLineItem = (item: InvoiceLineItem) => {
+    const newId = `free-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const copyItem: InvoiceLineItem = {
+      ...item,
+      id: newId
+    };
+    setCustomFreeItems((prev) => [...prev, copyItem]);
+    setOrderedItemIds((prev) => {
+      const currentIds = baseLineItems.map((i) => i.id);
+      const idx = currentIds.indexOf(item.id);
+      if (idx === -1) return [...prev, newId];
+      const next = [...currentIds];
+      next.splice(idx + 1, 0, newId);
+      return next;
+    });
+  };
+
+  const handleMoveLineItem = (itemId: string, direction: -1 | 1) => {
+    const currentIds = baseLineItems.map((i) => i.id);
+    const idx = currentIds.indexOf(itemId);
+    if (idx === -1) return;
+    const targetIdx = idx + direction;
+    if (targetIdx < 0 || targetIdx >= currentIds.length) return;
+    const next = [...currentIds];
+    const [moved] = next.splice(idx, 1);
+    next.splice(targetIdx, 0, moved);
+    setOrderedItemIds(next);
+  };
+
+  const handleRemoveLineItem = (itemId: string) => {
+    if (itemId.startsWith('free-')) {
+      setCustomFreeItems((prev) => prev.filter((fi) => fi.id !== itemId));
+      return;
+    }
+    if (itemId.startsWith('li-w-') || itemId.startsWith('li-')) {
+      const workId = itemId.replace(/^li-/, '');
+      if (selectedRecordIds.includes(workId)) {
+        setSelectedRecordIds((prev) => prev.filter((id) => id !== workId));
+        return;
+      }
+    }
+    setHiddenBaseItemIds((prev) => [...prev, itemId]);
+  };
+
+  const handleSaveCustomSnippet = (
+    category: SavedCustomSnippet['category'],
+    text: string,
+    extra?: { unit?: string; unitPrice?: number }
+  ) => {
+    const cleanText = text.trim();
+    if (!cleanText) return;
+    const label =
+      newSnippetLabel.trim() ||
+      cleanText.replace(/\r?\n/g, ' ').slice(0, 26) + (cleanText.length > 26 ? '…' : '');
+    const snippet: SavedCustomSnippet = {
+      id: `snip-${Date.now()}`,
+      category,
+      label,
+      text: cleanText,
+      unit: extra?.unit,
+      unitPrice: extra?.unitPrice
+    };
+    const next = [...savedSnippets, snippet];
+    setSavedSnippets(next);
+    persistSavedSnippets(next);
+    setNewSnippetLabel('');
+    setSavingSnippetCategory(null);
+  };
+
+  const handleDeleteCustomSnippet = (id: string) => {
+    const next = savedSnippets.filter((s) => s.id !== id);
+    setSavedSnippets(next);
+    persistSavedSnippets(next);
+  };
+
   const startInlineEditWork = (rec: WorkRecord) => {
     if (editingWorkId === rec.id) {
       setEditingWorkId(null);
       return;
     }
+    const hrs = rec.hours ?? 0;
+    const rate =
+      rec.hourly_rate !== null && rec.hourly_rate > 0
+        ? rec.hourly_rate
+        : hrs > 0 && rec.accounting_amount
+          ? Math.round((rec.accounting_amount / hrs) * 100) / 100
+          : 50;
+    const amt =
+      rec.accounting_amount !== null
+        ? rec.accounting_amount
+        : Math.round(hrs * rate * 100) / 100;
+
     setEditingWorkId(rec.id);
     setEditWorkTitle(rec.title);
     setEditWorkDate(rec.work_date);
-    setEditWorkHoursStr(String(rec.hours).replace('.', ','));
-    setEditWorkRateStr(rec.hourly_rate !== null ? String(rec.hourly_rate).replace('.', ',') : '');
-    setEditWorkAmountStr(
-      rec.accounting_amount !== null ? String(rec.accounting_amount).replace('.', ',') : ''
-    );
-    setEditWorkAmountManual(rec.hourly_rate === null && rec.accounting_amount !== null);
+    setEditWorkHoursStr(String(hrs).replace('.', ','));
+    setEditWorkRateStr(String(rate).replace('.', ','));
+    setEditWorkAmountStr(String(amt).replace('.', ','));
+    setEditWorkAmountManual(false);
   };
 
-  const clearWorkLineItemOverride = (workId: string) => {
-    const liKey = `li-${workId}`;
-    setLineItemOverrides((prev) => {
-      if (!(liKey in prev)) return prev;
-      const next = { ...prev };
-      delete next[liKey];
-      return next;
+  const handleInlineWorkHoursOrRateChange = (
+    rec: WorkRecord,
+    nextHoursStr: string,
+    nextRateStr: string
+  ) => {
+    setEditWorkHoursStr(nextHoursStr);
+    setEditWorkRateStr(nextRateStr);
+    const parsedH = parseDecimalInput(nextHoursStr);
+    const parsedR = parseDecimalInput(nextRateStr);
+    const matCost = rec.material_cost || 0;
+    const nextAmt = Math.round((parsedH * parsedR + matCost) * 100) / 100;
+    setEditWorkAmountStr(String(nextAmt).replace('.', ','));
+
+    updateWorkRecord(rec.id, {
+      title: editWorkTitle.trim() || rec.title,
+      work_date: editWorkDate || rec.work_date,
+      hours: parsedH,
+      hourly_rate: parsedR > 0 ? parsedR : null,
+      accounting_amount: nextAmt
+    });
+  };
+
+  const handleInlineWorkAmountChange = (rec: WorkRecord, nextAmtStr: string) => {
+    setEditWorkAmountStr(nextAmtStr);
+    setEditWorkAmountManual(true);
+    const parsedAmt = parseDecimalInput(nextAmtStr);
+    const parsedH = parseDecimalInput(editWorkHoursStr);
+    const parsedR = parseDecimalInput(editWorkRateStr);
+
+    updateWorkRecord(rec.id, {
+      title: editWorkTitle.trim() || rec.title,
+      work_date: editWorkDate || rec.work_date,
+      hours: parsedH,
+      hourly_rate: parsedR > 0 ? parsedR : null,
+      accounting_amount: parsedAmt
     });
   };
 
@@ -896,7 +1644,6 @@ export const RechnungModal: React.FC = () => {
     setEditWorkTitle(nextTitle);
     if (nextTitle.trim()) {
       updateWorkRecord(rec.id, { title: nextTitle.trim() });
-      clearWorkLineItemOverride(rec.id);
     }
   };
 
@@ -904,289 +1651,182 @@ export const RechnungModal: React.FC = () => {
     setEditWorkDate(nextDate);
     if (nextDate) {
       updateWorkRecord(rec.id, { work_date: nextDate });
-      clearWorkLineItemOverride(rec.id);
     }
-  };
-
-  const handleInlineWorkHoursOrRateChange = (
-    rec: WorkRecord,
-    nextHoursRaw: string,
-    nextRateRaw: string
-  ) => {
-    setEditWorkHoursStr(nextHoursRaw);
-    setEditWorkRateStr(nextRateRaw);
-    const h = parsePositiveDecimal(nextHoursRaw);
-    const hasRate = nextRateRaw.trim() !== '';
-    const r = hasRate
-      ? parsePositiveDecimal(nextRateRaw)
-      : rec.hourly_rate && rec.hourly_rate > 0
-        ? rec.hourly_rate
-        : 50;
-    const matCost = rec.material_cost || 0;
-    const calc = Math.round((h * r + matCost) * 100) / 100;
-    setEditWorkAmountStr(String(calc).replace('.', ','));
-
-    if (h > 0) {
-      updateWorkRecord(rec.id, {
-        hours: h,
-        hourly_rate: r,
-        accounting_amount: calc
-      });
-      clearWorkLineItemOverride(rec.id);
-    }
-  };
-
-  const handleInlineWorkAmountChange = (rec: WorkRecord, nextAmountRaw: string) => {
-    setEditWorkAmountManual(true);
-    setEditWorkAmountStr(nextAmountRaw);
-    const amt = parsePositiveDecimal(nextAmountRaw);
-    if (nextAmountRaw.trim() === '') return;
-
-    const r =
-      editWorkRateStr.trim() !== ''
-        ? parsePositiveDecimal(editWorkRateStr)
-        : rec.hourly_rate && rec.hourly_rate > 0
-          ? rec.hourly_rate
-          : 50;
-    const matCost = rec.material_cost || 0;
-    const nextHours =
-      r > 0 && matCost === 0
-        ? Math.round((Math.max(0, amt) / r) * 100) / 100
-        : parsePositiveDecimal(editWorkHoursStr) || rec.hours;
-
-    if (r > 0 && matCost === 0) {
-      setEditWorkHoursStr(String(nextHours).replace('.', ','));
-    }
-
-    updateWorkRecord(rec.id, {
-      hours: nextHours,
-      hourly_rate: r,
-      accounting_amount: Math.round(amt * 100) / 100
-    });
-    clearWorkLineItemOverride(rec.id);
   };
 
   const saveInlineEditWork = (rec: WorkRecord) => {
-    const nextHours = parsePositiveDecimal(editWorkHoursStr) || rec.hours;
-    const hasRate = editWorkRateStr.trim() !== '';
-    const nextRate = hasRate
-      ? parsePositiveDecimal(editWorkRateStr)
-      : rec.hourly_rate && rec.hourly_rate > 0
-        ? rec.hourly_rate
-        : 50;
+    const parsedH = parseDecimalInput(editWorkHoursStr);
+    const parsedR = parseDecimalInput(editWorkRateStr);
+    const parsedAmt = parseDecimalInput(editWorkAmountStr);
     const matCost = rec.material_cost || 0;
-
-    let nextAccountingAmount: number | null = null;
-    if (editWorkAmountManual && editWorkAmountStr.trim() !== '') {
-      nextAccountingAmount =
-        Math.round(parsePositiveDecimal(editWorkAmountStr) * 100) / 100;
-    } else if (nextRate !== null) {
-      nextAccountingAmount = Math.round((nextHours * nextRate + matCost) * 100) / 100;
-    } else if (editWorkAmountStr.trim() !== '') {
-      nextAccountingAmount =
-        Math.round(parsePositiveDecimal(editWorkAmountStr) * 100) / 100;
-    }
-
-    const reconciledHours =
-      editWorkAmountManual &&
-      nextAccountingAmount !== null &&
-      nextRate !== null &&
-      nextRate > 0 &&
-      matCost === 0
-        ? Math.round((nextAccountingAmount / nextRate) * 100) / 100
-        : nextHours;
+    const finalAmt = editWorkAmountManual
+      ? parsedAmt
+      : Math.round((parsedH * parsedR + matCost) * 100) / 100;
 
     updateWorkRecord(rec.id, {
-      title: editWorkTitle.trim() || rec.title,
+      title: editWorkTitle.trim() || 'Gartenarbeit',
       work_date: editWorkDate || rec.work_date,
-      hours: reconciledHours,
-      hourly_rate: nextRate,
-      accounting_amount: nextAccountingAmount
+      hours: parsedH,
+      hourly_rate: parsedR > 0 ? parsedR : null,
+      accounting_amount: finalAmt
     });
-    clearWorkLineItemOverride(rec.id);
-
-    if (!selectedRecordIds.includes(rec.id)) {
-      setSelectedRecordIds((prev) => [...prev, rec.id]);
-    }
     setEditingWorkId(null);
   };
 
-  const handleGeneratePauschalSummaryDescription = () => {
-    const parts: string[] = [];
-    if (allCombinedRecords.length > 0) {
-      const uniqueTitles = Array.from(new Set(allCombinedRecords.map((r) => r.title)));
-      const dates = allCombinedRecords.map((r) => formatDateDE(r.work_date));
-      const dateSummary =
-        dates.length <= 3
-          ? dates.join(', ')
-          : `${dates[0]} – ${dates[dates.length - 1]} (${dates.length} Einsätze)`;
-      parts.push(`${uniqueTitles.join(', ')} (${dateSummary})`);
+  const handleIssueDateChange = (nextDate: string) => {
+    setIssueDate(nextDate);
+    if (!invoiceNumManuallyChanged && !isEditingExistingInvoice) {
+      const nextInv = computeNextInvoiceNumber(invoices, nextDate);
+      setInvoiceNumberStr(nextInv.formatted);
     }
-    if (selectedMergeInvoices.length > 0) {
-      const invNums = selectedMergeInvoices.map((i) => i.invoice_number).join(', ');
-      parts.push(`Zusammenfassung aus ${invNums}`);
-    }
-    setPauschalDescription(
-      parts.length > 0 ? `Pauschalabrechnung: ${parts.join(' · ')}` : 'Garten- & Grünraumpflege pauschal'
-    );
   };
 
-  const handleAddFreeLineItem = () => {
-    const newItem: InvoiceLineItem = {
-      id: `free-${Date.now()}`,
-      description: 'Zusatzleistung / Position',
-      quantity_label: '1,00 Psch',
-      unit_price_label: '50,00 EUR',
-      amount: 50
-    };
-    setCustomFreeItems((prev) => [...prev, newItem]);
-    setPositionsEditorOpen(true);
+  const stepInvoiceNumber = (delta: number) => {
+    const year = issueDate.slice(0, 4) || String(new Date().getFullYear());
+    const nextCode = stepInvoiceCodeString(effectiveInvoiceNumber, delta, year);
+    setInvoiceNumberStr(nextCode);
+    setInvoiceNumManuallyChanged(true);
   };
 
-  const handleUpdateLineItemOverride = (
-    id: string,
-    patch: Partial<InvoiceLineItem>
-  ) => {
-    if (id.startsWith('free-')) {
-      setCustomFreeItems((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, ...patch } : item))
-      );
+  const stepCustomerNumber = (delta: number) => {
+    const nextCode = stepCustomerCodeString(effectiveCustomerNumber, delta);
+    setCustomerNumberStr(nextCode);
+  };
+
+  const handleSelectPaymentChoice = (choice: PaymentTermsChoice) => {
+    setPaymentChoice(choice);
+    const tpl = PAYMENT_TERMS_TEMPLATES.find((t) => t.key === choice);
+    if (tpl) {
+      setCustomPaymentTermsText(tpl.text);
+      if (!tpl.isCash) {
+        setCustomDueDateIso(addDaysIso(issueDate, tpl.dueDays));
+      } else {
+        setCustomDueDateIso(issueDate);
+      }
+    }
+  };
+
+  const handleCreateOrSaveInvoice = (openSendSheet = false) => {
+    if (!selectedCustomerId) return;
+    if (
+      allCombinedRecords.length === 0 &&
+      extraItems.length === 0 &&
+      customFreeItems.length === 0 &&
+      (!isPauschalMode || totalAmount <= 0)
+    ) {
       return;
     }
 
-    let computedPatch: Partial<InvoiceLineItem> = { ...patch };
+    const resolvedSubject = resolvePlaceholders(customSubjectText.trim()) || undefined;
+    const resolvedIntro = resolvePlaceholders(customIntroText.trim()) || undefined;
+    const resolvedClosing = resolvePlaceholders(customClosingText.trim()) || undefined;
+    const resolvedPaymentTerms = resolvePlaceholders(effectivePaymentTermsText);
 
-    // Wenn eine Position einer Arbeitsaufzeichnung (li-<workId>) bearbeitet wird,
-    // sofort die zugrunde liegende Arbeitsaufzeichnung (und damit Offene Stunden) aktualisieren!
-    if (id.startsWith('li-')) {
-      const recId = id.slice(3);
-      const rec = workRecords.find((w) => w.id === recId);
-      if (rec) {
-        const rate = rec.hourly_rate && rec.hourly_rate > 0 ? rec.hourly_rate : 50;
-        const matCost = rec.material_cost || 0;
-
-        if (patch.quantity_label !== undefined) {
-          const parsedHours = parsePositiveDecimal(patch.quantity_label);
-          if (parsedHours > 0) {
-            const nextAmount = Math.round((parsedHours * rate + matCost) * 100) / 100;
-            computedPatch.amount = nextAmount;
-            updateWorkRecord(recId, {
-              hours: parsedHours,
-              hourly_rate: rate,
-              accounting_amount: nextAmount
-            });
-          }
-        } else if (patch.unit_price_label !== undefined) {
-          const parsedRate = parsePositiveDecimal(patch.unit_price_label);
-          if (parsedRate > 0) {
-            const h = rec.hours || 1;
-            const nextAmount = Math.round((h * parsedRate + matCost) * 100) / 100;
-            computedPatch.amount = nextAmount;
-            updateWorkRecord(recId, {
-              hourly_rate: parsedRate,
-              accounting_amount: nextAmount
-            });
-          }
-        } else if (patch.amount !== undefined) {
-          const nextAmount = Math.round(patch.amount * 100) / 100;
-          const nextHours =
-            rate > 0 && matCost === 0
-              ? Math.round((nextAmount / rate) * 100) / 100
-              : rec.hours;
-          if (nextHours !== null) {
-            computedPatch.quantity_label = `${nextHours.toFixed(2).replace('.', ',')} Std`;
-          }
-          updateWorkRecord(recId, {
-            hours: nextHours,
-            hourly_rate: rate,
-            accounting_amount: nextAmount
-          });
-        }
-
-        if (patch.description !== undefined) {
-          const cleanedTitle = patch.description.split(' (')[0].split(' – ')[0].trim();
-          if (cleanedTitle) {
-            updateWorkRecord(recId, { title: cleanedTitle });
-          }
-        }
+    // FALL A: Bestehende Rechnung aktualisieren
+    if (isEditingExistingInvoice && existingInvoiceToEdit) {
+      updateInvoice(existingInvoiceToEdit.id, {
+        invoice_number: effectiveInvoiceNumber,
+        customer_id: selectedCustomerId,
+        customer_number: effectiveCustomerNumber,
+        billing_customer_name: effectiveRecipientName,
+        recipient_addition: customRecipientAddition.trim() || undefined,
+        recipient_street: customRecipientStreet.trim(),
+        recipient_zip: customRecipientZip.trim(),
+        recipient_city: customRecipientCity.trim(),
+        recipient_country: customRecipientCountry.trim() || 'Österreich',
+        contact_person: customContactPerson.trim() || ISSUER_CONTACT_PERSON,
+        reference_text: customReferenceText.trim() || undefined,
+        issue_date: issueDate,
+        due_date: dueIso,
+        service_period: effectiveServicePeriod,
+        subject_text: resolvedSubject,
+        intro_text: resolvedIntro,
+        payment_terms_text: resolvedPaymentTerms,
+        closing_text: resolvedClosing,
+        tax_note_text: customTaxNoteText,
+        footer_greeting_text: customFooterGreetingText.trim() || undefined,
+        invoice_type: invoiceTypeMode,
+        sammel_group_mode: isSammelMode ? sammelGroupMode : undefined,
+        is_pauschal: isPauschalMode,
+        paid_in_cash: isPaidInCash,
+        work_record_ids: allCombinedRecords.map((r) => r.id),
+        line_items: draftLineItems,
+        total_amount: totalAmount
+      });
+      setActiveModal(null);
+      setSelectedInvoiceId(existingInvoiceToEdit.id);
+      if (openSendSheet) {
+        setSendingInvoiceId(existingInvoiceToEdit.id);
       }
+      return;
     }
 
-    setLineItemOverrides((prev) => ({
-      ...prev,
-      [id]: {
-        ...(prev[id] || {}),
-        ...computedPatch
-      }
-    }));
-  };
-
-  const handleRemoveFreeLineItem = (id: string) => {
-    setCustomFreeItems((prev) => prev.filter((item) => item.id !== id));
-  };
-
-  const handleSwitchPauschalMode = (enablePauschal: boolean) => {
-    setIsPauschalMode(enablePauschal);
-    const currentSalutation =
-      currentIntroFirstLine || detectedSalutation.salutationLine;
-    if (enablePauschal) {
-      setPauschalSectionOpen(true);
-      if (activeIntroTemplate === 'standard') {
-        setActiveIntroTemplate('pauschal');
-        setCustomIntroText(replaceIntroSalutation(DEFAULT_PAUSCHAL_INTRO_TEXT, currentSalutation));
-      }
-    } else {
-      if (activeIntroTemplate === 'pauschal') {
-        setActiveIntroTemplate('standard');
-        setCustomIntroText(replaceIntroSalutation(DEFAULT_INVOICE_INTRO_TEXT, currentSalutation));
-      }
-    }
-  };
-
-  const handleCreateInvoice = (openSendSheetAfter: boolean) => {
-    if (!canIssue) return;
-    const inv = createInvoiceFromRecords(selectedCustomerId, selectedRecordIds, {
-      extraItems: allExtraItems,
+    // FALL B: Neue Rechnung ausstellen
+    const created = createInvoiceFromRecords(selectedCustomerId, selectedRecordIds, {
+      extraItems,
       customLineItems: draftLineItems,
       issueDate,
+      dueDate: dueIso,
       servicePeriod: effectiveServicePeriod,
       invoiceNumber: effectiveInvoiceNumber,
       dueDays,
       customerNumber: effectiveCustomerNumber,
-      paymentTermsText: effectivePaymentTerms,
-      subjectText: customSubjectText.trim() || undefined,
-      introText: sanitizedCustomIntroText.trim() || undefined,
-      closingText: customClosingText.trim() || undefined,
+      paymentTermsText: resolvedPaymentTerms,
+      subjectText: resolvedSubject,
+      introText: resolvedIntro,
+      closingText: resolvedClosing,
+      taxNoteText: customTaxNoteText,
+      footerGreetingText: customFooterGreetingText.trim() || undefined,
+      invoiceType: invoiceTypeMode,
+      sammelGroupMode: isSammelMode ? sammelGroupMode : undefined,
       isPauschal: isPauschalMode,
       replaceInvoiceIds: selectedMergeInvoiceIds,
-      paidInCash: isPaidInCash
+      paidInCash: isPaidInCash,
+      recipientName: effectiveRecipientName,
+      recipientAddition: customRecipientAddition.trim() || undefined,
+      recipientStreet: customRecipientStreet.trim(),
+      recipientZip: customRecipientZip.trim(),
+      recipientCity: customRecipientCity.trim(),
+      recipientCountry: customRecipientCountry.trim() || 'Österreich',
+      contactPerson: customContactPerson.trim() || ISSUER_CONTACT_PERSON,
+      referenceText: customReferenceText.trim() || undefined
     });
-    setPreselectedWorkRecordIds([]);
-    setSelectedInvoiceId(inv.id);
     setActiveModal(null);
+    setSelectedInvoiceId(created.id);
     navigate('M04_ABRECHNUNG');
-    if (openSendSheetAfter) {
-      setSendingInvoiceId(inv.id);
+    if (openSendSheet) {
+      setSendingInvoiceId(created.id);
     }
   };
 
+  const canIssue =
+    Boolean(selectedCustomerId) &&
+    (allCombinedRecords.length > 0 ||
+      preDiscountExtraItems.length > 0 ||
+      customFreeItems.length > 0 ||
+      (isPauschalMode && totalAmount > 0));
+
   const paymentSubtitle = isPaidInCash
-    ? 'Barzahlung (direkt bezahlt)'
+    ? 'Bar / Bereits bezahlt'
     : dueDays === 0
       ? 'Sofort fällig'
-      : `${dueDays} Tage Zahlungsziel`;
+      : `Ziel ${dueDays} Tage (${formatDateDE(dueIso)})`;
 
-  const activeExtraCount = allExtraItems.length;
-  const extraDeltaSum =
-    Math.round(allExtraItems.reduce((s, item) => s + item.amount, 0) * 100) / 100;
+  const headerTitle = isEditingExistingInvoice
+    ? 'Rechnung bearbeiten'
+    : isSammelMode
+      ? 'Sammelrechnung'
+      : isPauschalMode
+        ? 'Pauschalrechnung'
+        : 'Rechnung erstellen';
 
   return (
     <div className="absolute inset-0 z-50 bg-black/40 backdrop-blur-2xs flex flex-col justify-end animate-fade-in">
       <div className="flex-1" onClick={() => setActiveModal(null)} />
 
-      <div className="bg-white rounded-t-3xl border-t border-slate-200 shadow-2xl p-4 max-h-[94%] flex flex-col animate-slide-up">
-        {/* Header mit Original-Logo & Live-Rechnungsnummer */}
-        <div className="flex items-center justify-between pb-2.5 border-b border-slate-100">
+      <div className="bg-white rounded-t-3xl border-t border-slate-200 shadow-2xl p-4 max-h-[93%] flex flex-col animate-slide-up">
+        {/* Header mit Original-Logo + 1-Tipp A4-Live-Vorschau-Umschalter */}
+        <div className="flex items-center justify-between pb-2.5 border-b border-slate-100 gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <img
               src={HAFNER_LOGO_URL}
@@ -1196,7 +1836,7 @@ export const RechnungModal: React.FC = () => {
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
                 <h2 className="text-base font-bold text-slate-900 leading-tight truncate">
-                  {isPauschalMode ? 'Pauschalrechnung' : 'Rechnung vorbereiten'}
+                  {headerTitle}
                 </h2>
                 <span className="px-1.5 py-0.5 rounded-md bg-indigo-50 text-[#3138A0] font-bold text-[10px] shrink-0">
                   {effectiveInvoiceNumber}
@@ -1207,19 +1847,34 @@ export const RechnungModal: React.FC = () => {
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setActiveModal(null)}
-            className="w-9 h-9 flex items-center justify-center text-slate-500 hover:text-slate-800 rounded-full hover:bg-slate-100 transition-colors shrink-0"
-          >
-            <X size={20} />
-          </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowPdfPreview((p) => !p)}
+              className={`h-9 px-2.5 rounded-xl text-[11px] font-bold flex items-center gap-1 border transition-colors ${
+                showPdfPreview
+                  ? 'bg-[#3138A0] border-[#3138A0] text-white'
+                  : 'bg-slate-50 border-slate-200 text-[#3138A0] hover:bg-indigo-50'
+              }`}
+            >
+              <FileText size={13} />
+              <span>{showPdfPreview ? 'Editor' : 'A4 Beleg'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveModal(null)}
+              className="w-9 h-9 flex items-center justify-center text-slate-500 hover:text-slate-800 rounded-full hover:bg-slate-100 transition-colors shrink-0"
+            >
+              <X size={20} />
+            </button>
+          </div>
         </div>
 
         {/* Originalgetreue A4 PDF-Vorschau */}
         {showPdfPreview ? (
           <div className="flex-1 overflow-y-auto py-3 space-y-3 overscroll-contain">
-            <InvoicePaperPreview data={previewData} isDraft />
+            <InvoicePaperPreview data={previewData} isDraft={!isEditingExistingInvoice} />
 
             <div className="grid grid-cols-2 gap-2 pt-1">
               <button
@@ -1227,32 +1882,39 @@ export const RechnungModal: React.FC = () => {
                 onClick={() => setShowPdfPreview(false)}
                 className="h-11 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs rounded-xl transition-colors"
               >
-                ← Zurück zum Entwurf
+                ← Zurück zum Baukasten
               </button>
               <button
                 type="button"
                 disabled={!canIssue}
-                onClick={() => handleCreateInvoice(true)}
+                onClick={() => handleCreateOrSaveInvoice(true)}
                 className="h-11 bg-[#3138A0] hover:bg-[#272d82] disabled:opacity-50 text-white font-semibold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-colors"
               >
                 <Mail size={14} />
-                <span>Ausstellen & Senden</span>
+                <span>{isEditingExistingInvoice ? 'Speichern & Senden' : 'Ausstellen & Senden'}</span>
               </button>
             </div>
           </div>
         ) : (
-          /* Entwurfs-Ansicht: Übersicht oben, alle Optionen übersichtlich darunter (Pixel 10 Pro) */
+          /* RECHNUNGS-BAUKASTEN (SEVDESK-STIL, PIXEL 10 PRO DESIGN) */
           <div className="flex-1 overflow-y-auto py-3 flex flex-col gap-3 text-xs text-slate-700 overscroll-contain">
-            {/* OBEN: Gesamtbetrag & Modus-Umschalter (Einzelabrechnung vs. Pauschalherstellung) */}
-            <div className="space-y-2.5">
+            {/* OBEN: Gesamtbetrag, 3-Stufen-Rechnungsart & Schnell-Sprungleiste */}
+            <div className="space-y-2">
               <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl flex items-center justify-between gap-2">
-                <div>
-                  <span className="font-bold text-slate-900 block">
-                    {isPauschalMode ? 'Pauschalbetrag brutto:' : 'Gesamtbetrag brutto:'}
+                <div className="min-w-0">
+                  <span className="font-bold text-slate-900 block truncate">
+                    {isSammelMode
+                      ? `Sammelrechnung (${allCombinedRecords.length} Arbeiten · ${draftLineItems.length} Pos.)`
+                      : isPauschalMode
+                        ? 'Pauschalbetrag brutto:'
+                        : `Gesamtbetrag brutto (${draftLineItems.length} Pos.):`}
                   </span>
-                  <span className="text-[10px] text-slate-500">
-                    Gem. §6 Abs. 1 Z 27 UStG 1994 ·{' '}
-                    {isPaidInCash ? 'Bar bezahlt' : `Fällig bis ${formatDateDE(dueIso)}`}
+                  <span className="text-[10px] text-slate-500 block truncate">
+                    {customTaxNoteText === 'KEINE'
+                      ? 'Ohne USt-Hinweis'
+                      : 'Gem. §6 Abs. 1 Z 27 UStG'}
+                    {' · '}
+                    {isPaidInCash ? 'Bereits bezahlt' : `Fällig bis ${formatDateDE(dueIso)}`}
                   </span>
                 </div>
                 <span className="text-base font-bold text-[#B4470B] shrink-0 tabular-nums">
@@ -1260,50 +1922,238 @@ export const RechnungModal: React.FC = () => {
                 </span>
               </div>
 
-              {/* 1-Tipp Umschalter: Einzelpositionen vs. Pauschalherstellung */}
-              <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-2xl">
+              {/* 3-Wege Rechnungsart-Umschalter: Einzelrechnung · Sammelrechnung · Pauschalrechnung */}
+              <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-2xl">
                 <button
                   type="button"
-                  onClick={() => handleSwitchPauschalMode(false)}
-                  className={`h-9 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                    !isPauschalMode
+                  onClick={() => handleSwitchInvoiceTypeMode('standard')}
+                  className={`h-9 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-all ${
+                    invoiceTypeMode === 'standard'
                       ? 'bg-white text-[#3138A0] shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  <Receipt size={14} />
-                  <span>Einzelpositionen</span>
+                  <Receipt size={13} />
+                  <span>Einzel</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleSwitchPauschalMode(true)}
-                  className={`h-9 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                    isPauschalMode
+                  onClick={() => handleSwitchInvoiceTypeMode('sammel')}
+                  className={`h-9 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-all ${
+                    invoiceTypeMode === 'sammel'
                       ? 'bg-[#3138A0] text-white shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  <Layers size={14} />
-                  <span>Pauschalherstellung</span>
+                  <FolderKanban size={13} />
+                  <span>Sammelrechnung</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchInvoiceTypeMode('pauschal')}
+                  className={`h-9 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 transition-all ${
+                    invoiceTypeMode === 'pauschal'
+                      ? 'bg-[#3138A0] text-white shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Layers size={13} />
+                  <span>Pauschal</span>
                 </button>
               </div>
 
-              {/* PAUSCHALHERSTELLUNG & MEHRERE RECHNUNGEN ZUSAMMENFASSEN */}
-              {(isPauschalMode || selectedMergeInvoiceIds.length > 0) && (
+              {/* Schnell-Sprungleiste für Textbausteine, Positionen & Spezialfälle */}
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTextOptionsOpen(true);
+                    window.setTimeout(
+                      () => textSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+                      60
+                    );
+                  }}
+                  className={`h-8 px-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition-colors ${
+                    textOptionsOpen
+                      ? 'bg-indigo-50 border-[#3138A0] text-[#3138A0]'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <Edit3 size={12} />
+                  <span>Textbausteine</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPositionsEditorOpen(true);
+                    window.setTimeout(
+                      () =>
+                        positionsSectionRef.current?.scrollIntoView({
+                          behavior: 'smooth',
+                          block: 'start'
+                        }),
+                      60
+                    );
+                  }}
+                  className={`h-8 px-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition-colors ${
+                    positionsEditorOpen
+                      ? 'bg-indigo-50 border-[#3138A0] text-[#3138A0]'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <FileText size={12} />
+                  <span>Positionen ({draftLineItems.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSpecialOptionsOpen(true);
+                    window.setTimeout(
+                      () =>
+                        specialSectionRef.current?.scrollIntoView({
+                          behavior: 'smooth',
+                          block: 'start'
+                        }),
+                      60
+                    );
+                  }}
+                  className={`h-8 px-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition-colors ${
+                    specialOptionsOpen
+                      ? 'bg-indigo-50 border-[#3138A0] text-[#3138A0]'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <Sliders size={12} />
+                  <span>Spezialfälle</span>
+                </button>
+              </div>
+
+              {/* SAMMELRECHNUNG & PAUSCHALRECHNUNG KONFIGURATION */}
+              {(isSammelMode || isPauschalMode || selectedMergeInvoiceIds.length > 0) && (
                 <CollapsibleCard
-                  title="Pauschalrechnung & Rechnungen bündeln"
-                  subtitle={
-                    selectedMergeInvoiceIds.length > 0
-                      ? `${selectedMergeInvoiceIds.length} Rechnungen + ${selectedRecordIds.length} Arbeiten → ${allCombinedRecords.length} als abgerechnet`
-                      : 'Pauschalbetrag festlegen oder mehrere Rechnungen zusammenfassen'
+                  title={
+                    isSammelMode
+                      ? 'Sammelrechnung: Bündelung & Zeitraum'
+                      : 'Pauschalrechnung & Rechnungen bündeln'
                   }
-                  icon={<Layers size={16} />}
+                  subtitle={
+                    isSammelMode
+                      ? `${allCombinedRecords.length} Einsätze → ${
+                          sammelGroupMode === 'by_service'
+                            ? 'Nach Tätigkeit gebündelt'
+                            : sammelGroupMode === 'by_object'
+                              ? 'Nach Objekt gebündelt'
+                              : 'Chronologisch mit Datum'
+                        }`
+                      : selectedMergeInvoiceIds.length > 0
+                        ? `${selectedMergeInvoiceIds.length} Rechnungen + ${selectedRecordIds.length} Arbeiten`
+                        : 'Festpreis festlegen oder bestehende Rechnungen bündeln'
+                  }
+                  icon={isSammelMode ? <FolderKanban size={16} /> : <Layers size={16} />}
                   iconBgClassName="bg-indigo-50 text-[#3138A0] border-indigo-100"
                   open={pauschalSectionOpen}
                   onToggle={() => setPauschalSectionOpen((p) => !p)}
                 >
                   <div className="space-y-3 text-xs">
-                    {/* Pauschalbetrag & Bezeichnung */}
+                    {/* SAMMELRECHNUNG: Gruppierungs-Modus & Zeitraum-Schnellauswahl */}
+                    {isSammelMode && (
+                      <div className="space-y-2.5">
+                        <div>
+                          <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                            Darstellung der Positionen auf der Sammelrechnung
+                          </label>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {(
+                              [
+                                {
+                                  id: 'chronological',
+                                  title: 'Einzeln m. Datum',
+                                  sub: '04.11. · Tätigkeit'
+                                },
+                                {
+                                  id: 'by_service',
+                                  title: 'Nach Tätigkeit',
+                                  sub: 'Gleiche summiert'
+                                },
+                                {
+                                  id: 'by_object',
+                                  title: 'Nach Objekt',
+                                  sub: 'Pro Liegenschaft'
+                                }
+                              ] as const
+                            ).map((m) => {
+                              const active = sammelGroupMode === m.id;
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  onClick={() => setSammelGroupMode(m.id)}
+                                  className={`p-2 rounded-xl border text-left transition-all ${
+                                    active
+                                      ? 'bg-[#3138A0] border-[#3138A0] text-white shadow-2xs'
+                                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                                  }`}
+                                >
+                                  <span className="font-bold text-[11px] block leading-tight">
+                                    {m.title}
+                                  </span>
+                                  <span
+                                    className={`text-[9.5px] block mt-0.5 ${
+                                      active ? 'text-indigo-100' : 'text-slate-400'
+                                    }`}
+                                  >
+                                    {m.sub}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Sammelrechnung: 1-Tipp Zeitraum-Filter für offene Arbeiten */}
+                        <div>
+                          <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                            Offene Arbeiten nach Zeitraum / Objekt bündeln
+                          </label>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleSelectByPeriodPreset('all')}
+                              className="px-2.5 h-7 rounded-lg bg-white border border-slate-200 hover:border-[#3138A0] text-[11px] font-semibold text-slate-700"
+                            >
+                              Alle offenen ({availableRecords.length})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSelectByPeriodPreset('cur_month')}
+                              className="px-2.5 h-7 rounded-lg bg-white border border-slate-200 hover:border-[#3138A0] text-[11px] font-semibold text-slate-700"
+                            >
+                              {currentMonthLabel}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSelectByPeriodPreset('prev_month')}
+                              className="px-2.5 h-7 rounded-lg bg-white border border-slate-200 hover:border-[#3138A0] text-[11px] font-semibold text-slate-700"
+                            >
+                              {prevMonthLabel}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleSelectByPeriodPreset('all_objects')}
+                              className={`px-2.5 h-7 rounded-lg border text-[11px] font-semibold transition-colors ${
+                                showAllOpenRecords
+                                  ? 'bg-[#3138A0] border-[#3138A0] text-white'
+                                  : 'bg-white border-slate-200 text-slate-700'
+                              }`}
+                            >
+                              Alle Kunden / Sub-Objekte ({totalOpenNonLcrCount})
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* PAUSCHALRECHNUNG: Pauschalbetrag & Bezeichnung */}
                     {isPauschalMode && (
                       <div className="space-y-2.5">
                         <div className="grid grid-cols-12 gap-2 items-end">
@@ -1386,84 +2236,86 @@ export const RechnungModal: React.FC = () => {
                       </div>
                     )}
 
-                    {/* Mehrere bestehende Rechnungen auswählen & zu einer Pauschalrechnung bündeln */}
-                    <div className="pt-2 border-t border-slate-200/80 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <span className="font-bold text-slate-800 block text-[11px]">
-                            Aus bestehenden Rechnungen zusammenfassen ({selectedMergeInvoiceIds.length})
-                          </span>
-                          <span className="text-[10px] text-slate-500 block">
-                            Arbeiten daraus werden als abgerechnet markiert & einsortiert
-                          </span>
+                    {/* Mehrere bestehende Rechnungen auswählen & zu einer Sammel-/Pauschalrechnung bündeln */}
+                    {!isEditingExistingInvoice && (
+                      <div className="pt-2 border-t border-slate-200/80 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <span className="font-bold text-slate-800 block text-[11px]">
+                              Bestehende Rechnungen einbeziehen ({selectedMergeInvoiceIds.length})
+                            </span>
+                            <span className="text-[10px] text-slate-500 block">
+                              Gewählte Einzelrechnungen werden in dieser Rechnung zusammengefasst
+                            </span>
+                          </div>
+                          {invoices.filter((i) => !i.is_storno && i.status !== 'cancelled').length >
+                            mergeableInvoices.length || showAllInvoicesForMerge ? (
+                            <button
+                              type="button"
+                              onClick={() => setShowAllInvoicesForMerge((p) => !p)}
+                              className={`px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 ${
+                                showAllInvoicesForMerge
+                                  ? 'bg-[#3138A0] text-white'
+                                  : 'bg-white border border-slate-200 text-slate-700'
+                              }`}
+                            >
+                              Alle Kunden
+                            </button>
+                          ) : null}
                         </div>
-                        {invoices.filter((i) => !i.is_storno && i.status !== 'cancelled').length >
-                          mergeableInvoices.length || showAllInvoicesForMerge ? (
-                          <button
-                            type="button"
-                            onClick={() => setShowAllInvoicesForMerge((p) => !p)}
-                            className={`px-2 py-1 rounded-lg text-[10px] font-bold shrink-0 ${
-                              showAllInvoicesForMerge
-                                ? 'bg-[#3138A0] text-white'
-                                : 'bg-white border border-slate-200 text-slate-700'
-                            }`}
-                          >
-                            Alle Kunden
-                          </button>
-                        ) : null}
-                      </div>
 
-                      {mergeableInvoices.length === 0 ? (
-                        <p className="text-[11px] text-slate-400 italic">
-                          Keine bestehenden Rechnungen für diesen Kunden vorhanden.
-                        </p>
-                      ) : (
-                        <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
-                          {mergeableInvoices.map((inv) => {
-                            const isChecked = selectedMergeInvoiceIds.includes(inv.id);
-                            const linkedCount = workRecords.filter(
-                              (w) =>
-                                inv.work_record_ids.includes(w.id) || w.settlement_id === inv.id
-                            ).length;
-                            return (
-                              <div
-                                key={inv.id}
-                                onClick={() => toggleMergeInvoice(inv.id)}
-                                className={`p-2 rounded-xl border cursor-pointer flex items-center justify-between gap-2 transition-colors ${
-                                  isChecked
-                                    ? 'bg-indigo-50/70 border-[#3138A0]'
-                                    : 'bg-white border-slate-200 hover:border-slate-300'
-                                }`}
-                              >
-                                <div className="flex items-center gap-2 min-w-0">
-                                  <div
-                                    className={`w-4.5 h-4.5 rounded-md flex items-center justify-center border shrink-0 ${
-                                      isChecked
-                                        ? 'bg-[#3138A0] border-[#3138A0] text-white'
-                                        : 'bg-white border-slate-300'
-                                    }`}
-                                  >
-                                    {isChecked && <Check size={11} strokeWidth={3} />}
+                        {mergeableInvoices.length === 0 ? (
+                          <p className="text-[11px] text-slate-400 italic">
+                            Keine bestehenden Rechnungen für diesen Kunden vorhanden.
+                          </p>
+                        ) : (
+                          <div className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
+                            {mergeableInvoices.map((inv) => {
+                              const isChecked = selectedMergeInvoiceIds.includes(inv.id);
+                              const linkedCount = workRecords.filter(
+                                (w) =>
+                                  inv.work_record_ids.includes(w.id) || w.settlement_id === inv.id
+                              ).length;
+                              return (
+                                <div
+                                  key={inv.id}
+                                  onClick={() => toggleMergeInvoice(inv.id)}
+                                  className={`p-2 rounded-xl border cursor-pointer flex items-center justify-between gap-2 transition-colors ${
+                                    isChecked
+                                      ? 'bg-indigo-50/70 border-[#3138A0]'
+                                      : 'bg-white border-slate-200 hover:border-slate-300'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <div
+                                      className={`w-4.5 h-4.5 rounded-md flex items-center justify-center border shrink-0 ${
+                                        isChecked
+                                          ? 'bg-[#3138A0] border-[#3138A0] text-white'
+                                          : 'bg-white border-slate-300'
+                                      }`}
+                                    >
+                                      {isChecked && <Check size={11} strokeWidth={3} />}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <span className="font-bold text-slate-900 block text-xs truncate">
+                                        {inv.invoice_number} · {inv.billing_customer_name}
+                                      </span>
+                                      <span className="text-[10px] text-slate-500 block">
+                                        {formatDateDE(inv.issue_date)} · {linkedCount}{' '}
+                                        {linkedCount === 1 ? 'Arbeit' : 'Arbeiten'}
+                                      </span>
+                                    </div>
                                   </div>
-                                  <div className="min-w-0">
-                                    <span className="font-bold text-slate-900 block text-xs truncate">
-                                      {inv.invoice_number} · {inv.billing_customer_name}
-                                    </span>
-                                    <span className="text-[10px] text-slate-500 block">
-                                      {formatDateDE(inv.issue_date)} · {linkedCount}{' '}
-                                      {linkedCount === 1 ? 'Arbeit' : 'Arbeiten'}
-                                    </span>
-                                  </div>
+                                  <span className="font-bold text-xs text-slate-900 shrink-0 tabular-nums">
+                                    {formatEuro(inv.total_amount)}
+                                  </span>
                                 </div>
-                                <span className="font-bold text-xs text-slate-900 shrink-0 tabular-nums">
-                                  {formatEuro(inv.total_amount)}
-                                </span>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </CollapsibleCard>
               )}
@@ -1473,7 +2325,9 @@ export const RechnungModal: React.FC = () => {
                 <div className="flex items-center justify-between gap-2 mb-1.5">
                   <div>
                     <label className="font-semibold text-slate-700 block">
-                      Offene Arbeiten ({selectedRecordIds.length}/{availableRecords.length} gewählt)
+                      {isEditingExistingInvoice
+                        ? `Zugeordnete Arbeiten (${selectedRecordIds.length}/${availableRecords.length})`
+                        : `Offene Arbeiten (${selectedRecordIds.length}/${availableRecords.length} gewählt)`}
                     </label>
                     <span className="text-[10px] text-slate-400">
                       Antippen zum direkten Bearbeiten · Checkbox für Auswahl
@@ -1511,11 +2365,12 @@ export const RechnungModal: React.FC = () => {
                   <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-center text-slate-500">
                     <p className="text-xs">Keine offenen Arbeiten für diesen Kunden.</p>
                     <p className="text-[10px] text-slate-400 mt-0.5">
-                      Sie können oben eine Pauschalrechnung oder unten eine freie Position erstellen.
+                      Sie können oben eine Pauschalrechnung oder unten freie Positionen aus
+                      Textbausteinen hinzufügen.
                     </p>
                   </div>
                 ) : (
-                  <div className="max-h-72 overflow-y-auto overscroll-contain space-y-2 pr-0.5">
+                  <div className="max-h-64 overflow-y-auto overscroll-contain space-y-2 pr-0.5">
                     {availableRecords.map((rec) => {
                       const isSelected = selectedRecordIds.includes(rec.id);
                       const isEditingThis = editingWorkId === rec.id;
@@ -1540,7 +2395,6 @@ export const RechnungModal: React.FC = () => {
                         >
                           <div className="p-3 flex items-center justify-between gap-2">
                             <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                              {/* Checkbox links: schaltet Auswahl um */}
                               <button
                                 type="button"
                                 onClick={() => toggleRecord(rec.id)}
@@ -1554,7 +2408,6 @@ export const RechnungModal: React.FC = () => {
                                 {isSelected && <Check size={14} strokeWidth={3} />}
                               </button>
 
-                              {/* Textbereich: Antippen öffnet sofortige Direkt-Bearbeitung */}
                               <div
                                 onClick={() => startInlineEditWork(rec)}
                                 className="min-w-0 flex-1 cursor-pointer"
@@ -1587,7 +2440,6 @@ export const RechnungModal: React.FC = () => {
                               </div>
                             </div>
 
-                            {/* Betrag rechts: Antippen öffnet ebenfalls Direkt-Bearbeitung */}
                             <button
                               type="button"
                               onClick={() => startInlineEditWork(rec)}
@@ -1603,7 +2455,6 @@ export const RechnungModal: React.FC = () => {
                             </button>
                           </div>
 
-                          {/* DIREKT-BEARBEITUNG BEIM ANTIPPEN (LIVE-SYNC MIT OFFENEN STUNDEN) */}
                           {isEditingThis && (
                             <div className="px-3 pb-3 pt-2.5 border-t border-indigo-100 bg-indigo-50/30 space-y-2.5">
                               <div className="grid grid-cols-12 gap-2">
@@ -1614,7 +2465,9 @@ export const RechnungModal: React.FC = () => {
                                   <input
                                     type="text"
                                     value={editWorkTitle}
-                                    onChange={(e) => handleInlineWorkTitleChange(rec, e.target.value)}
+                                    onChange={(e) =>
+                                      handleInlineWorkTitleChange(rec, e.target.value)
+                                    }
                                     className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-hidden focus:border-[#3138A0]"
                                   />
                                 </div>
@@ -1625,7 +2478,9 @@ export const RechnungModal: React.FC = () => {
                                   <input
                                     type="date"
                                     value={editWorkDate}
-                                    onChange={(e) => handleInlineWorkDateChange(rec, e.target.value)}
+                                    onChange={(e) =>
+                                      handleInlineWorkDateChange(rec, e.target.value)
+                                    }
                                     className="w-full h-9 px-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900 outline-hidden focus:border-[#3138A0]"
                                   />
                                 </div>
@@ -1679,14 +2534,15 @@ export const RechnungModal: React.FC = () => {
                                     type="text"
                                     inputMode="decimal"
                                     value={editWorkAmountStr}
-                                    onChange={(e) => handleInlineWorkAmountChange(rec, e.target.value)}
+                                    onChange={(e) =>
+                                      handleInlineWorkAmountChange(rec, e.target.value)
+                                    }
                                     placeholder="Gesamt €"
                                     className="w-full h-9 px-2.5 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-[#B4470B] outline-hidden focus:border-[#3138A0]"
                                   />
                                 </div>
                               </div>
 
-                              {/* 1-Tipp Stundensatz-Schnellwahl */}
                               <div className="flex items-center justify-between gap-1.5 flex-wrap">
                                 <div className="flex items-center gap-1 flex-wrap">
                                   {[45, 50, 55, 60, 70].map((rate) => (
@@ -1723,7 +2579,6 @@ export const RechnungModal: React.FC = () => {
                                       deleteWorkRecord(rec.id);
                                     }}
                                     className="px-2.5 h-8 bg-red-50 border border-red-200 rounded-xl text-[11px] font-semibold text-red-600"
-                                    title="Arbeitsaufzeichnung löschen"
                                   >
                                     Löschen
                                   </button>
@@ -1746,57 +2601,59 @@ export const RechnungModal: React.FC = () => {
               </div>
             </div>
 
-            {/* UNTERER BEREICH: Alle Rechnungsoptionen übersichtlich & direkt editierbar */}
+            {/* UNTERER BEREICH: Empfänger, Belegkopf & die 4 Baukasten-Karten */}
             <div className="mt-auto pt-2.5 border-t border-slate-100 space-y-3">
-              {/* Empfänger (automatisch erkannt) & aus Kundenkonto übernommene Kundennummer + direkte Ansprache */}
+              {/* Empfänger & Kundennummer + Direkte Ansprache */}
               <div className="space-y-2">
-                <div className="space-y-2">
-                  <div>
-                    <label className="font-semibold text-slate-700 mb-1 flex items-center justify-between gap-1">
-                      <span className="flex items-center gap-1">
-                        <User size={13} className="text-[#3138A0]" />
-                        <span>Rechnungsempfänger</span>
-                      </span>
-                      <span className="text-[10px] font-bold text-[#2C7738] bg-emerald-50 px-1.5 py-0.5 rounded">
-                        Auto erkannt
-                      </span>
-                    </label>
-                    <CustomerSelectField
-                      customers={customers}
-                      value={selectedCustomerId}
-                      onChange={(nextCustId) => applyRecipientSelection(nextCustId, true)}
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl">
-                    <span className="text-xs font-semibold text-slate-600">
-                      Kunden-Nr. auf Rechnung
+                <div>
+                  <label className="font-semibold text-slate-700 mb-1 flex items-center justify-between gap-1">
+                    <span className="flex items-center gap-1">
+                      <User size={13} className="text-[#3138A0]" />
+                      <span>Rechnungsempfänger</span>
                     </span>
-                    <div className="flex items-center h-9 w-36 bg-white border border-slate-200 rounded-xl overflow-hidden focus-within:border-[#3138A0]">
-                      <button
-                        type="button"
-                        onClick={() => stepCustomerNumber(-1)}
-                        aria-label="Kundennummer verringern"
-                        className="w-8 h-full flex items-center justify-center text-slate-600 hover:bg-slate-100 active:bg-slate-200 shrink-0 border-r border-slate-200/80"
-                      >
-                        <Minus size={13} />
-                      </button>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        value={customerNumberStr}
-                        onChange={(e) => setCustomerNumberStr(e.target.value)}
-                        className="min-w-0 flex-1 h-full px-1 bg-transparent text-center font-bold text-xs text-slate-900 outline-hidden"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => stepCustomerNumber(1)}
-                        aria-label="Kundennummer erhöhen"
-                        className="w-8 h-full flex items-center justify-center text-[#3138A0] hover:bg-indigo-50 active:bg-indigo-100 shrink-0 border-l border-slate-200/80"
-                      >
-                        <Plus size={13} />
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSpecialOptionsOpen((p) => !p)}
+                      className="text-[10px] font-bold text-[#3138A0] hover:underline"
+                    >
+                      Adresse / Spezialfall anpassen →
+                    </button>
+                  </label>
+                  <CustomerSelectField
+                    customers={customers}
+                    value={selectedCustomerId || ''}
+                    onChange={(nextCustId) => applyRecipientSelection(nextCustId, true)}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl">
+                  <span className="text-xs font-semibold text-slate-600">
+                    Kunden-Nr. auf Rechnung
+                  </span>
+                  <div className="flex items-center h-9 w-36 bg-white border border-slate-200 rounded-xl overflow-hidden focus-within:border-[#3138A0]">
+                    <button
+                      type="button"
+                      onClick={() => stepCustomerNumber(-1)}
+                      aria-label="Kundennummer verringern"
+                      className="w-8 h-full flex items-center justify-center text-slate-600 hover:bg-slate-100 active:bg-slate-200 shrink-0 border-r border-slate-200/80"
+                    >
+                      <Minus size={13} />
+                    </button>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={customerNumberStr}
+                      onChange={(e) => setCustomerNumberStr(e.target.value)}
+                      className="min-w-0 flex-1 h-full px-1 bg-transparent text-center font-bold text-xs text-slate-900 outline-hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => stepCustomerNumber(1)}
+                      aria-label="Kundennummer erhöhen"
+                      className="w-8 h-full flex items-center justify-center text-[#3138A0] hover:bg-indigo-50 active:bg-indigo-100 shrink-0 border-l border-slate-200/80"
+                    >
+                      <Plus size={13} />
+                    </button>
                   </div>
                 </div>
 
@@ -1807,11 +2664,11 @@ export const RechnungModal: React.FC = () => {
                   </div>
                 )}
 
-                {/* Direkte Ansprache in der Rechnung (automatisch aus Empfängername erkannt + 1-Tipp Wahl) */}
+                {/* Direkte Ansprache auf Rechnung (1-Tipp Wahl) */}
                 <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[11px] font-bold text-slate-600">
-                      Direkte Ansprache auf Rechnung:
+                      Direkte Ansprache:
                     </span>
                     <span className="text-[11px] font-bold text-[#3138A0] truncate">
                       {currentIntroFirstLine || detectedSalutation.salutationLine}
@@ -1885,7 +2742,7 @@ export const RechnungModal: React.FC = () => {
                 </div>
               </div>
 
-              {/* Rechnungsnummer (+/- Stepper + Direktwahl) & Rechnungsdatum */}
+              {/* Rechnungsnummer (+/- Stepper) & Rechnungsdatum */}
               <div className="grid grid-cols-12 gap-2">
                 <div className="col-span-7">
                   <div className="flex items-center justify-between mb-1">
@@ -1893,19 +2750,20 @@ export const RechnungModal: React.FC = () => {
                       <Hash size={12} className="text-[#3138A0]" />
                       <span>Rechnungs-Nr.</span>
                     </label>
-                    {effectiveInvoiceNumber !== autoNextInvoice.formatted && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setInvoiceNumberStr(autoNextInvoice.formatted);
-                          setInvoiceNumManuallyChanged(false);
-                        }}
-                        className="text-[10px] font-semibold text-[#3138A0] flex items-center gap-0.5 hover:underline"
-                      >
-                        <RotateCcw size={10} />
-                        <span>Auto ({autoNextInvoice.formatted})</span>
-                      </button>
-                    )}
+                    {effectiveInvoiceNumber !== autoNextInvoice.formatted &&
+                      !isEditingExistingInvoice && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInvoiceNumberStr(autoNextInvoice.formatted);
+                            setInvoiceNumManuallyChanged(false);
+                          }}
+                          className="text-[10px] font-semibold text-[#3138A0] flex items-center gap-0.5 hover:underline"
+                        >
+                          <RotateCcw size={10} />
+                          <span>Auto ({autoNextInvoice.formatted})</span>
+                        </button>
+                      )}
                   </div>
 
                   <div className="flex items-center h-11 bg-slate-50 border border-slate-200 rounded-xl overflow-hidden focus-within:bg-white focus-within:border-[#3138A0]">
@@ -1947,7 +2805,7 @@ export const RechnungModal: React.FC = () => {
 
                 <div className="col-span-5">
                   <div className="flex items-center justify-between mb-1">
-                    <label className="font-semibold text-slate-700">Datum</label>
+                    <label className="font-semibold text-slate-700">Rechnungsdatum</label>
                     {issueDate !== todayIso && (
                       <button
                         type="button"
@@ -1967,31 +2825,27 @@ export const RechnungModal: React.FC = () => {
                 </div>
               </div>
 
-              {/* Zahlungsziel / Zahlungsart (1-Tipp-Auswahl) */}
+              {/* Zahlungsziel / Zahlungsart (inkl. Skonto, Bar, Überwiesen) */}
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="font-semibold text-slate-700">Zahlungsziel / Zahlungsart</label>
+                  <label className="font-semibold text-slate-700">
+                    Zahlungsziel & Zahlungsart
+                  </label>
                   <span className="text-[10px] font-medium text-slate-500">
-                    {isPaidInCash ? 'Direkt als bezahlt verbucht' : `Fällig am ${formatDateDE(dueIso)}`}
+                    {isPaidInCash
+                      ? 'Direkt als bezahlt verbucht'
+                      : `Fällig am ${formatDateDE(dueIso)}`}
                   </span>
                 </div>
-                <div className="grid grid-cols-5 gap-1.5">
-                  {(
-                    [
-                      { id: '0', label: 'Sofort' },
-                      { id: '7', label: '7 Tage' },
-                      { id: '14', label: '14 Tage' },
-                      { id: '30', label: '30 Tage' },
-                      { id: 'cash', label: 'Bar' }
-                    ] as const
-                  ).map((opt) => {
-                    const active = paymentChoice === opt.id;
+                <div className="grid grid-cols-4 gap-1.5">
+                  {PAYMENT_TERMS_TEMPLATES.map((opt) => {
+                    const active = paymentChoice === opt.key;
                     return (
                       <button
-                        key={opt.id}
+                        key={opt.key}
                         type="button"
-                        onClick={() => setPaymentChoice(opt.id)}
-                        className={`h-9 rounded-xl border text-[11px] font-semibold transition-all active:scale-97 ${
+                        onClick={() => handleSelectPaymentChoice(opt.key)}
+                        className={`h-8.5 px-1.5 rounded-xl border text-[10.5px] font-semibold truncate transition-all active:scale-97 ${
                           active
                             ? 'bg-[#3138A0] border-[#3138A0] text-white shadow-2xs'
                             : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -2011,7 +2865,7 @@ export const RechnungModal: React.FC = () => {
                   {[
                     {
                       key: 'auto',
-                      label: 'Aus Arbeiten',
+                      label: `Aus Arbeiten (${autoServicePeriod})`,
                       val: '',
                       isActive:
                         customServicePeriod.trim() === '' ||
@@ -2059,217 +2913,699 @@ export const RechnungModal: React.FC = () => {
                 />
               </div>
 
-              {/* AUSKLAPPBAR 1: RECHNUNGSTEXT & VORLAGEN DIREKT EDITIERBAR */}
-              <CollapsibleCard
-                title="Rechnungstext & Vorlagen"
-                subtitle="Betreff, Anschreiben & Zahlungstext direkt bearbeiten"
-                icon={<Edit3 size={15} />}
-                iconBgClassName="bg-indigo-50 text-[#3138A0] border-indigo-100"
-                open={textOptionsOpen}
-                onToggle={() => setTextOptionsOpen((p) => !p)}
-              >
-                <div className="space-y-3 text-xs">
-                  {/* 1-Tipp Textvorlagen */}
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-700 block mb-1">
-                      Vorlage wählen (1-Tipp)
-                    </label>
-                    <div className="flex flex-wrap gap-1.5">
-                      {INTRO_TEMPLATES.map((tpl) => {
-                        const active = activeIntroTemplate === tpl.key;
-                        return (
+              {/* BAUKASTEN 1: TEXTBAUSTEINE (BETREFF, EINLEITUNG, ZAHLUNGSTEXT, SCHLUSSTEXT, STEUERHINWEIS) */}
+              <div ref={textSectionRef}>
+                <CollapsibleCard
+                  title="Textbausteine & Rechnungstexte"
+                  subtitle="Fertige & eigene Bausteine für Betreff, Einleitung & Fußtext"
+                  icon={<Edit3 size={15} />}
+                  iconBgClassName="bg-indigo-50 text-[#3138A0] border-indigo-100"
+                  open={textOptionsOpen}
+                  onToggle={() => setTextOptionsOpen((p) => !p)}
+                >
+                  <div className="space-y-3.5 text-xs">
+                    {/* Platzhalter-Leiste */}
+                    <div className="p-2 bg-indigo-50/60 border border-indigo-100 rounded-xl">
+                      <span className="text-[10px] font-bold text-[#3138A0] flex items-center gap-1 mb-1">
+                        <Sparkles size={11} />
+                        <span>Automatische Platzhalter (werden auf der Rechnung eingesetzt):</span>
+                      </span>
+                      <div className="flex flex-wrap gap-1">
+                        {[
+                          { tag: '{RECHNUNGSNUMMER}', label: 'Rechnungs-Nr.' },
+                          { tag: '{ZEITRAUM}', label: 'Zeitraum' },
+                          { tag: '{MONAT}', label: 'Monat' },
+                          { tag: '{KUNDENNAME}', label: 'Kundenname' },
+                          { tag: '{FAELLIGKEIT}', label: 'Fälligkeit' },
+                          { tag: '{GESAMTBETRAG}', label: 'Gesamt €' }
+                        ].map((ph) => (
                           <button
-                            key={tpl.key}
+                            key={ph.tag}
                             type="button"
-                            onClick={() => {
-                              setActiveIntroTemplate(tpl.key);
-                              const currentSalutation =
-                                currentIntroFirstLine || detectedSalutation.salutationLine;
-                              setCustomIntroText(
-                                replaceIntroSalutation(tpl.text, currentSalutation)
-                              );
-                            }}
-                            className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors ${
-                              active
-                                ? 'bg-[#3138A0] border-[#3138A0] text-white'
-                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                            }`}
+                            onClick={() =>
+                              setCustomIntroText((prev) => `${prev.trimEnd()} ${ph.tag}`)
+                            }
+                            className="px-1.5 py-0.5 rounded bg-white border border-indigo-200 text-[9.5px] font-mono font-semibold text-[#3138A0] hover:bg-indigo-100"
+                            title={`${ph.tag} in Einleitungstext einfügen`}
                           >
-                            {tpl.label}
+                            +{ph.label}
                           </button>
-                        );
-                      })}
+                        ))}
+                      </div>
                     </div>
-                  </div>
 
-                  {/* Betreffzeile direkt editierbar */}
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-700 block mb-1">
-                      Betreff / Überschrift
-                    </label>
-                    <input
-                      type="text"
-                      value={customSubjectText}
-                      onChange={(e) => setCustomSubjectText(e.target.value)}
-                      placeholder={defaultSubjectPlaceholder}
-                      className="w-full h-10 px-3 bg-white border border-slate-200 rounded-xl focus:border-[#3138A0] outline-hidden text-xs font-bold text-slate-900"
-                    />
-                  </div>
+                    {/* 1. Betreff-Textbausteine */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-bold text-slate-700">
+                          Betreffzeile / Überschrift
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSavingSnippetCategory((prev) =>
+                              prev === 'subject' ? null : 'subject'
+                            )
+                          }
+                          className="text-[10px] font-bold text-[#3138A0] flex items-center gap-0.5 hover:underline"
+                        >
+                          <BookmarkPlus size={11} />
+                          <span>Als Baustein merken</span>
+                        </button>
+                      </div>
 
-                  {/* Einleitungstext / Anschreiben direkt editierbar */}
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-700 block mb-1">
-                      Anschreiben / Einleitungstext
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={customIntroText}
-                      onChange={(e) => setCustomIntroText(e.target.value)}
-                      className="w-full p-2.5 bg-white border border-slate-200 rounded-xl focus:border-[#3138A0] outline-hidden text-xs text-slate-900 leading-relaxed resize-none"
-                    />
-                  </div>
+                      <div className="flex flex-wrap gap-1">
+                        {SUBJECT_TEMPLATES.map((tpl) => {
+                          const resolved = resolvePlaceholders(tpl.template);
+                          const active =
+                            customSubjectText === tpl.template || customSubjectText === resolved;
+                          return (
+                            <button
+                              key={tpl.key}
+                              type="button"
+                              onClick={() => setCustomSubjectText(resolved)}
+                              className={`px-2 py-1 rounded-lg border text-[10px] font-semibold transition-colors ${
+                                active
+                                  ? 'bg-[#3138A0] border-[#3138A0] text-white'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {tpl.label}
+                            </button>
+                          );
+                        })}
+                        {savedSnippets
+                          .filter((s) => s.category === 'subject')
+                          .map((snip) => (
+                            <div key={snip.id} className="inline-flex items-center">
+                              <button
+                                type="button"
+                                onClick={() => setCustomSubjectText(resolvePlaceholders(snip.text))}
+                                className="px-2 py-1 rounded-l-lg border border-indigo-200 bg-indigo-50 text-[#3138A0] text-[10px] font-bold"
+                              >
+                                ★ {snip.label}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCustomSnippet(snip.id)}
+                                className="px-1.5 py-1 rounded-r-lg border border-l-0 border-indigo-200 bg-indigo-50 text-red-600 text-[10px] font-bold"
+                                title="Eigenen Baustein löschen"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
+                      </div>
 
-                  {/* Zahlungsbedingungen & Schlusstext direkt editierbar */}
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-700 block mb-1">
-                      Zahlungsbedingungen
-                    </label>
-                    <input
-                      type="text"
-                      value={customPaymentTermsText}
-                      onChange={(e) => setCustomPaymentTermsText(e.target.value)}
-                      placeholder={autoPaymentTermsClause}
-                      className="w-full h-10 px-3 bg-white border border-slate-200 rounded-xl focus:border-[#3138A0] outline-hidden text-xs text-slate-900"
-                    />
-                  </div>
+                      {savingSnippetCategory === 'subject' && (
+                        <div className="flex items-center gap-1.5 p-2 bg-indigo-50 rounded-xl border border-indigo-200">
+                          <input
+                            type="text"
+                            value={newSnippetLabel}
+                            onChange={(e) => setNewSnippetLabel(e.target.value)}
+                            placeholder="Name des Betreff-Bausteins..."
+                            className="flex-1 h-8 px-2.5 bg-white border border-slate-200 rounded-lg text-xs"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSaveCustomSnippet(
+                                'subject',
+                                customSubjectText || defaultSubjectPlaceholder
+                              )
+                            }
+                            className="px-2.5 h-8 bg-[#3138A0] text-white rounded-lg text-[11px] font-bold"
+                          >
+                            Speichern
+                          </button>
+                        </div>
+                      )}
 
-                  {!isPaidInCash && (
-                    <div>
-                      <label className="text-[11px] font-bold text-slate-700 block mb-1">
-                        Zusätzlicher Überweisungs- / Schlusstext (optional)
-                      </label>
+                      <input
+                        type="text"
+                        value={customSubjectText}
+                        onChange={(e) => setCustomSubjectText(e.target.value)}
+                        placeholder={defaultSubjectPlaceholder}
+                        className="w-full h-10 px-3 bg-white border border-slate-200 rounded-xl focus:border-[#3138A0] outline-hidden text-xs font-bold text-slate-900"
+                      />
+                    </div>
+
+                    {/* 2. Einleitungstext / Anschreiben-Textbausteine */}
+                    <div className="space-y-1.5 pt-2 border-t border-slate-200/70">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-bold text-slate-700">
+                          Einleitungstext / Anschreiben
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSavingSnippetCategory((prev) => (prev === 'intro' ? null : 'intro'))
+                          }
+                          className="text-[10px] font-bold text-[#3138A0] flex items-center gap-0.5 hover:underline"
+                        >
+                          <BookmarkPlus size={11} />
+                          <span>Als Baustein merken</span>
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1">
+                        {INTRO_TEMPLATES.map((tpl) => {
+                          const active = activeIntroTemplate === tpl.key;
+                          return (
+                            <button
+                              key={tpl.key}
+                              type="button"
+                              onClick={() => {
+                                setActiveIntroTemplate(tpl.key);
+                                const currentSalutation =
+                                  currentIntroFirstLine || detectedSalutation.salutationLine;
+                                setCustomIntroText(
+                                  replaceIntroSalutation(
+                                    resolvePlaceholders(tpl.text),
+                                    currentSalutation
+                                  )
+                                );
+                              }}
+                              className={`px-2 py-1 rounded-lg border text-[10px] font-semibold transition-colors ${
+                                active
+                                  ? 'bg-[#3138A0] border-[#3138A0] text-white'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {tpl.label}
+                            </button>
+                          );
+                        })}
+                        {savedSnippets
+                          .filter((s) => s.category === 'intro')
+                          .map((snip) => (
+                            <div key={snip.id} className="inline-flex items-center">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const currentSalutation =
+                                    currentIntroFirstLine || detectedSalutation.salutationLine;
+                                  setCustomIntroText(
+                                    replaceIntroSalutation(
+                                      resolvePlaceholders(snip.text),
+                                      currentSalutation
+                                    )
+                                  );
+                                }}
+                                className="px-2 py-1 rounded-l-lg border border-indigo-200 bg-indigo-50 text-[#3138A0] text-[10px] font-bold"
+                              >
+                                ★ {snip.label}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCustomSnippet(snip.id)}
+                                className="px-1.5 py-1 rounded-r-lg border border-l-0 border-indigo-200 bg-indigo-50 text-red-600 text-[10px] font-bold"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
+                      </div>
+
+                      {savingSnippetCategory === 'intro' && (
+                        <div className="flex items-center gap-1.5 p-2 bg-indigo-50 rounded-xl border border-indigo-200">
+                          <input
+                            type="text"
+                            value={newSnippetLabel}
+                            onChange={(e) => setNewSnippetLabel(e.target.value)}
+                            placeholder="Name des Einleitungs-Bausteins..."
+                            className="flex-1 h-8 px-2.5 bg-white border border-slate-200 rounded-lg text-xs"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleSaveCustomSnippet('intro', customIntroText)}
+                            className="px-2.5 h-8 bg-[#3138A0] text-white rounded-lg text-[11px] font-bold"
+                          >
+                            Speichern
+                          </button>
+                        </div>
+                      )}
+
+                      <textarea
+                        rows={3}
+                        value={customIntroText}
+                        onChange={(e) => setCustomIntroText(e.target.value)}
+                        className="w-full p-2.5 bg-white border border-slate-200 rounded-xl focus:border-[#3138A0] outline-hidden text-xs text-slate-900 leading-relaxed resize-none"
+                      />
+                    </div>
+
+                    {/* 3. Zahlungsbedingungen-Textbausteine */}
+                    <div className="space-y-1.5 pt-2 border-t border-slate-200/70">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-bold text-slate-700">
+                          Zahlungsbedingungen (Fußtext Zeile 1)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSavingSnippetCategory((prev) =>
+                              prev === 'payment' ? null : 'payment'
+                            )
+                          }
+                          className="text-[10px] font-bold text-[#3138A0] flex items-center gap-0.5 hover:underline"
+                        >
+                          <BookmarkPlus size={11} />
+                          <span>Als Baustein merken</span>
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1">
+                        {PAYMENT_TERMS_TEMPLATES.map((tpl) => {
+                          const active = effectivePaymentTermsText === tpl.text;
+                          return (
+                            <button
+                              key={tpl.key}
+                              type="button"
+                              onClick={() => handleSelectPaymentChoice(tpl.key)}
+                              className={`px-2 py-1 rounded-lg border text-[10px] font-semibold transition-colors ${
+                                active
+                                  ? 'bg-[#3138A0] border-[#3138A0] text-white'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {tpl.label}
+                            </button>
+                          );
+                        })}
+                        {savedSnippets
+                          .filter((s) => s.category === 'payment')
+                          .map((snip) => (
+                            <div key={snip.id} className="inline-flex items-center">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCustomPaymentTermsText(resolvePlaceholders(snip.text))
+                                }
+                                className="px-2 py-1 rounded-l-lg border border-indigo-200 bg-indigo-50 text-[#3138A0] text-[10px] font-bold"
+                              >
+                                ★ {snip.label}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCustomSnippet(snip.id)}
+                                className="px-1.5 py-1 rounded-r-lg border border-l-0 border-indigo-200 bg-indigo-50 text-red-600 text-[10px] font-bold"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
+                      </div>
+
+                      {savingSnippetCategory === 'payment' && (
+                        <div className="flex items-center gap-1.5 p-2 bg-indigo-50 rounded-xl border border-indigo-200">
+                          <input
+                            type="text"
+                            value={newSnippetLabel}
+                            onChange={(e) => setNewSnippetLabel(e.target.value)}
+                            placeholder="Name der Zahlungsbedingung..."
+                            className="flex-1 h-8 px-2.5 bg-white border border-slate-200 rounded-lg text-xs"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSaveCustomSnippet('payment', effectivePaymentTermsText)
+                            }
+                            className="px-2.5 h-8 bg-[#3138A0] text-white rounded-lg text-[11px] font-bold"
+                          >
+                            Speichern
+                          </button>
+                        </div>
+                      )}
+
+                      <input
+                        type="text"
+                        value={customPaymentTermsText}
+                        onChange={(e) => setCustomPaymentTermsText(e.target.value)}
+                        placeholder={autoPaymentTermsClause}
+                        className="w-full h-10 px-3 bg-white border border-slate-200 rounded-xl focus:border-[#3138A0] outline-hidden text-xs text-slate-900"
+                      />
+                    </div>
+
+                    {/* 4. Schlusstext / Überweisungshinweis-Textbausteine */}
+                    <div className="space-y-1.5 pt-2 border-t border-slate-200/70">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-bold text-slate-700">
+                          Schlusstext / Überweisungshinweis
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSavingSnippetCategory((prev) =>
+                              prev === 'closing' ? null : 'closing'
+                            )
+                          }
+                          className="text-[10px] font-bold text-[#3138A0] flex items-center gap-0.5 hover:underline"
+                        >
+                          <BookmarkPlus size={11} />
+                          <span>Als Baustein merken</span>
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1">
+                        {CLOSING_TEMPLATES.map((tpl) => {
+                          const resolved = resolvePlaceholders(tpl.text);
+                          const active =
+                            customClosingText === tpl.text || customClosingText === resolved;
+                          return (
+                            <button
+                              key={tpl.key}
+                              type="button"
+                              onClick={() => setCustomClosingText(resolved)}
+                              className={`px-2 py-1 rounded-lg border text-[10px] font-semibold transition-colors ${
+                                active
+                                  ? 'bg-[#3138A0] border-[#3138A0] text-white'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {tpl.label}
+                            </button>
+                          );
+                        })}
+                        {savedSnippets
+                          .filter((s) => s.category === 'closing')
+                          .map((snip) => (
+                            <div key={snip.id} className="inline-flex items-center">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setCustomClosingText(resolvePlaceholders(snip.text))
+                                }
+                                className="px-2 py-1 rounded-l-lg border border-indigo-200 bg-indigo-50 text-[#3138A0] text-[10px] font-bold"
+                              >
+                                ★ {snip.label}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCustomSnippet(snip.id)}
+                                className="px-1.5 py-1 rounded-r-lg border border-l-0 border-indigo-200 bg-indigo-50 text-red-600 text-[10px] font-bold"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
+                      </div>
+
+                      {savingSnippetCategory === 'closing' && (
+                        <div className="flex items-center gap-1.5 p-2 bg-indigo-50 rounded-xl border border-indigo-200">
+                          <input
+                            type="text"
+                            value={newSnippetLabel}
+                            onChange={(e) => setNewSnippetLabel(e.target.value)}
+                            placeholder="Name des Schlusstext-Bausteins..."
+                            className="flex-1 h-8 px-2.5 bg-white border border-slate-200 rounded-lg text-xs"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleSaveCustomSnippet('closing', customClosingText)}
+                            className="px-2.5 h-8 bg-[#3138A0] text-white rounded-lg text-[11px] font-bold"
+                          >
+                            Speichern
+                          </button>
+                        </div>
+                      )}
+
                       <textarea
                         rows={2}
-                        value={customClosingText}
+                        value={customClosingText === 'KEINE' ? '' : customClosingText}
                         onChange={(e) => setCustomClosingText(e.target.value)}
-                        placeholder={`Bitte überweisen Sie den Rechnungsbetrag unter Angabe der Rechnungsnummer auf das unten angegebene Konto. Der Rechnungsbetrag ist bis zum ${formatDateDE(dueIso)} fällig.`}
+                        placeholder={
+                          customClosingText === 'KEINE'
+                            ? '(Schlusstext ausgeblendet)'
+                            : `Bitte überweisen Sie den Rechnungsbetrag unter Angabe der Rechnungsnummer auf das unten angegebene Konto. Der Rechnungsbetrag ist bis zum ${formatDateDE(dueIso)} fällig.`
+                        }
                         className="w-full p-2.5 bg-white border border-slate-200 rounded-xl focus:border-[#3138A0] outline-hidden text-xs text-slate-900 resize-none"
                       />
                     </div>
-                  )}
-                </div>
-              </CollapsibleCard>
+                  </div>
+                </CollapsibleCard>
+              </div>
 
-              {/* AUSKLAPPBAR 2: RECHNUNGSPOSITIONEN & FREIE POSITIONEN DIREKT BEARBEITEN */}
-              <CollapsibleCard
-                title="Positionstexte & Freie Positionen"
-                subtitle={`${draftLineItems.length} ${
-                  draftLineItems.length === 1 ? 'Position' : 'Positionen'
-                } auf der Rechnung direkt anpassen`}
-                icon={<FileText size={15} />}
-                iconBgClassName="bg-slate-100 text-slate-700 border-slate-200"
-                open={positionsEditorOpen}
-                onToggle={() => setPositionsEditorOpen((p) => !p)}
-              >
-                <div className="space-y-2.5 text-xs">
-                  {baseLineItems.map((item, idx) => {
-                    const isFree = item.id.startsWith('free-');
-                    return (
-                      <div
-                        key={item.id}
-                        className="p-2.5 bg-white border border-slate-200 rounded-xl space-y-2"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10px] font-bold text-slate-400 uppercase">
-                            Position {idx + 1}
-                          </span>
-                          {isFree && (
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveFreeLineItem(item.id)}
-                              className="text-[10px] font-bold text-[#B42318] flex items-center gap-0.5"
-                            >
-                              <Trash2 size={11} />
-                              <span>Entfernen</span>
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          type="text"
-                          value={item.description}
-                          onChange={(e) =>
-                            handleUpdateLineItemOverride(item.id, {
-                              description: e.target.value
-                            })
-                          }
-                          placeholder="Beschreibung auf Rechnung..."
-                          className="w-full h-9 px-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-900 outline-hidden focus:bg-white focus:border-[#3138A0]"
-                        />
-                        <div className="grid grid-cols-3 gap-1.5">
-                          <div>
-                            <label className="text-[10px] text-slate-500 block">Menge</label>
-                            <input
-                              type="text"
-                              value={item.quantity_label}
-                              onChange={(e) =>
-                                handleUpdateLineItemOverride(item.id, {
-                                  quantity_label: e.target.value
-                                })
-                              }
-                              className="w-full h-8 px-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-900"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] text-slate-500 block">Einzelpreis</label>
-                            <input
-                              type="text"
-                              value={item.unit_price_label}
-                              onChange={(e) =>
-                                handleUpdateLineItemOverride(item.id, {
-                                  unit_price_label: e.target.value
-                                })
-                              }
-                              className="w-full h-8 px-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-900"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] text-slate-500 block">Gesamt (€)</label>
-                            <input
-                              type="text"
-                              inputMode="decimal"
-                              value={String(item.amount).replace('.', ',')}
-                              onChange={(e) => {
-                                const parsed = parseSignedDecimalInput(e.target.value);
-                                handleUpdateLineItemOverride(item.id, {
-                                  amount: parsed
-                                });
-                              }}
-                              className="w-full h-8 px-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-bold text-[#B4470B]"
-                            />
-                          </div>
-                        </div>
+              {/* BAUKASTEN 2: RECHNUNGSPOSITIONEN & POSITIONS-TEXTBAUSTEINE (SEVDESK-STIL) */}
+              <div ref={positionsSectionRef}>
+                <CollapsibleCard
+                  title="Positionen-Baukasten & Leistungsbausteine"
+                  subtitle={`${draftLineItems.length} ${
+                    draftLineItems.length === 1 ? 'Position' : 'Positionen'
+                  } · Textbausteine, Einheiten & Reihenfolge`}
+                  icon={<FileText size={15} />}
+                  iconBgClassName="bg-slate-100 text-slate-700 border-slate-200"
+                  open={positionsEditorOpen}
+                  onToggle={() => setPositionsEditorOpen((p) => !p)}
+                >
+                  <div className="space-y-3 text-xs">
+                    {/* Schnell-Einfügen: Fertige Positions-Textbausteine */}
+                    <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5">
+                      <span className="text-[11px] font-bold text-slate-700 block">
+                        + Position aus Textbaustein hinzufügen (1-Tipp):
+                      </span>
+                      <div className="flex flex-wrap gap-1">
+                        {POSITION_TEMPLATES.map((pt) => (
+                          <button
+                            key={pt.key}
+                            type="button"
+                            onClick={() => handleAddFreeLineItem(pt)}
+                            className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:border-[#3138A0] hover:bg-indigo-50/40 text-[10px] font-semibold text-slate-700 transition-colors"
+                          >
+                            + {pt.label}
+                          </button>
+                        ))}
+                        {savedSnippets
+                          .filter((s) => s.category === 'position')
+                          .map((snip) => (
+                            <div key={snip.id} className="inline-flex items-center">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleAddFreeLineItem({
+                                    description: snip.text,
+                                    unit: snip.unit || 'Psch',
+                                    defaultQty: 1,
+                                    defaultPrice: snip.unitPrice ?? 50
+                                  })
+                                }
+                                className="px-2 py-1 rounded-l-lg border border-indigo-200 bg-indigo-50 text-[#3138A0] text-[10px] font-bold"
+                              >
+                                + ★ {snip.label}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCustomSnippet(snip.id)}
+                                className="px-1.5 py-1 rounded-r-lg border border-l-0 border-indigo-200 bg-indigo-50 text-red-600 text-[10px] font-bold"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ))}
                       </div>
-                    );
-                  })}
+                    </div>
 
-                  <button
-                    type="button"
-                    onClick={handleAddFreeLineItem}
-                    className="w-full h-9 rounded-xl border border-dashed border-[#3138A0] bg-indigo-50/50 hover:bg-indigo-50 text-[#3138A0] font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
-                  >
-                    <Plus size={14} />
-                    <span>Freie Rechnungsposition hinzufügen</span>
-                  </button>
-                </div>
-              </CollapsibleCard>
+                    {/* Liste aller Positionen auf der Rechnung */}
+                    {baseLineItems.map((item, idx) => {
+                      const calc = getPositionCalcState(item);
+                      return (
+                        <div
+                          key={item.id}
+                          className="p-2.5 bg-white border border-slate-200 rounded-xl space-y-2 shadow-2xs"
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[10px] font-bold text-[#3138A0] uppercase">
+                              Pos. {idx + 1}
+                            </span>
 
-              {/* AUSKLAPPBAR 3: ANFAHRT, PAUSCHALEN & NACHLASS */}
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => handleMoveLineItem(item.id, -1)}
+                                className="w-6 h-6 rounded-md bg-slate-50 border border-slate-200 disabled:opacity-35 flex items-center justify-center text-slate-600 hover:bg-slate-100"
+                                title="Position nach oben"
+                              >
+                                <ArrowUp size={11} />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === baseLineItems.length - 1}
+                                onClick={() => handleMoveLineItem(item.id, 1)}
+                                className="w-6 h-6 rounded-md bg-slate-50 border border-slate-200 disabled:opacity-35 flex items-center justify-center text-slate-600 hover:bg-slate-100"
+                                title="Position nach unten"
+                              >
+                                <ArrowDown size={11} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDuplicateLineItem(item)}
+                                className="w-6 h-6 rounded-md bg-slate-50 border border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-100"
+                                title="Position duplizieren"
+                              >
+                                <Copy size={11} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleSaveCustomSnippet('position', item.description, {
+                                    unit: calc.unit,
+                                    unitPrice: parseSignedDecimalInput(calc.unitPrice)
+                                  })
+                                }
+                                className="px-1.5 h-6 rounded-md bg-indigo-50 border border-indigo-200 flex items-center gap-0.5 text-[9.5px] font-bold text-[#3138A0]"
+                                title="Diese Position als eigenen Baustein speichern"
+                              >
+                                <BookmarkPlus size={10} />
+                                <span>Merken</span>
+                              </button>
+                              {baseLineItems.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveLineItem(item.id)}
+                                  className="w-6 h-6 rounded-md bg-red-50 border border-red-200 flex items-center justify-center text-[#B42318]"
+                                  title="Position aus Rechnung entfernen"
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Positionstext + 1-Tipp Textbaustein-Auswahl */}
+                          <textarea
+                            rows={2}
+                            value={item.description}
+                            onChange={(e) =>
+                              handleUpdateLineItemOverride(item.id, {
+                                description: e.target.value
+                              })
+                            }
+                            placeholder="Beschreibung auf Rechnung..."
+                            className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs font-bold text-slate-900 outline-hidden focus:bg-white focus:border-[#3138A0] resize-none"
+                          />
+
+                          {/* Einheit-Schnellwahl Chips */}
+                          <div className="flex items-center gap-1 flex-wrap">
+                            <span className="text-[10px] text-slate-400 mr-0.5">Einheit:</span>
+                            {UNIT_PRESETS.map((u) => {
+                              const activeUnit = calc.unit === u;
+                              return (
+                                <button
+                                  key={u}
+                                  type="button"
+                                  onClick={() =>
+                                    handlePositionQtyOrPriceCalc(
+                                      item,
+                                      calc.qty,
+                                      u,
+                                      calc.unitPrice
+                                    )
+                                  }
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border transition-colors ${
+                                    activeUnit
+                                      ? 'bg-[#3138A0] border-[#3138A0] text-white'
+                                      : 'bg-slate-50 border-slate-200 text-slate-600'
+                                  }`}
+                                >
+                                  {u}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {/* Menge × Einzelpreis = Gesamt (€) UND Freitext-Label */}
+                          <div className="grid grid-cols-12 gap-1.5">
+                            <div className="col-span-3">
+                              <label className="text-[10px] text-slate-500 block">
+                                Menge ({calc.unit})
+                              </label>
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                value={calc.qty}
+                                onChange={(e) =>
+                                  handlePositionQtyOrPriceCalc(
+                                    item,
+                                    e.target.value,
+                                    calc.unit,
+                                    calc.unitPrice
+                                  )
+                                }
+                                className="w-full h-8 px-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-900"
+                              />
+                            </div>
+                            <div className="col-span-4">
+                              <label className="text-[10px] text-slate-500 block">
+                                Einzelpreis (€)
+                              </label>
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                value={calc.unitPrice}
+                                onChange={(e) =>
+                                  handlePositionQtyOrPriceCalc(
+                                    item,
+                                    calc.qty,
+                                    calc.unit,
+                                    e.target.value
+                                  )
+                                }
+                                className="w-full h-8 px-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-900"
+                              />
+                            </div>
+                            <div className="col-span-5">
+                              <label className="text-[10px] text-slate-500 block">
+                                Gesamt (€)
+                              </label>
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                value={String(item.amount).replace('.', ',')}
+                                onChange={(e) => {
+                                  const parsed = parseSignedDecimalInput(e.target.value);
+                                  handleUpdateLineItemOverride(item.id, {
+                                    amount: parsed
+                                  });
+                                }}
+                                className="w-full h-8 px-2 bg-slate-50 border border-indigo-200 rounded-lg text-[11px] font-bold text-[#B4470B]"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleAddFreeLineItem()}
+                        className="h-9 rounded-xl border border-dashed border-[#3138A0] bg-indigo-50/50 hover:bg-indigo-50 text-[#3138A0] font-bold text-xs flex items-center justify-center gap-1 transition-colors"
+                      >
+                        <Plus size={14} />
+                        <span>Freie Position</span>
+                      </button>
+                      {hiddenBaseItemIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setHiddenBaseItemIds([])}
+                          className="h-9 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-semibold text-xs flex items-center justify-center gap-1 transition-colors"
+                        >
+                          <RotateCcw size={13} />
+                          <span>Alle einblenden</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </CollapsibleCard>
+              </div>
+
+              {/* BAUKASTEN 3: ANFAHRT, PAUSCHALEN & RABATT (% ODER €) */}
               <CollapsibleCard
-                title="Anfahrt, Pauschalen & Nachlass"
+                title="Anfahrt, Pauschalen & Rabatt"
                 subtitle={
                   activeExtraCount > 0
-                    ? `${activeExtraCount} gewählt (${extraDeltaSum >= 0 ? '+' : ''}${formatEuro(extraDeltaSum)})`
-                    : 'Anfahrtspauschale, Entsorgung, Kleinmaterial oder Rabatt'
+                    ? `${activeExtraCount} aktiv (${extraDeltaSum >= 0 ? '+' : ''}${formatEuro(extraDeltaSum)})`
+                    : 'Anfahrtspauschale, Entsorgung, Kleinmaterial oder Nachlass'
                 }
                 icon={<Car size={15} />}
                 iconBgClassName="bg-indigo-50 text-[#3138A0] border-indigo-100"
@@ -2309,7 +3645,6 @@ export const RechnungModal: React.FC = () => {
                       Häufige Pauschalen
                     </label>
 
-                    {/* Grünschnitt-Entsorgung */}
                     <div className="p-2 rounded-xl border border-slate-200 bg-white space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <button
@@ -2363,7 +3698,6 @@ export const RechnungModal: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Klein- & Verbrauchsmaterial */}
                     <div className="p-2 rounded-xl border border-slate-200 bg-white space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <button
@@ -2418,30 +3752,81 @@ export const RechnungModal: React.FC = () => {
                     </div>
                   </div>
 
-                  {/* Nachlass / Rabatt Schnellwahl */}
-                  <div className="pt-1 border-t border-slate-200/80">
-                    <label className="text-[11px] font-semibold text-slate-700 block mb-1">
-                      Nachlass / Rabatt
-                    </label>
-                    <div className="grid grid-cols-4 gap-1.5">
-                      {[0, 3, 5, 10].map((pct) => {
-                        const active = discountPercent === pct;
-                        return (
-                          <button
-                            key={pct}
-                            type="button"
-                            onClick={() => setDiscountPercent(pct)}
-                            className={`h-8.5 rounded-xl border text-[11px] font-semibold transition-colors ${
-                              active
-                                ? 'bg-[#3138A0] border-[#3138A0] text-white'
-                                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                            }`}
-                          >
-                            {pct === 0 ? 'Kein' : `−${pct} %`}
-                          </button>
-                        );
-                      })}
+                  {/* Flexibler Nachlass / Rabatt (% oder €) */}
+                  <div className="pt-2 border-t border-slate-200/80 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[11px] font-semibold text-slate-700">
+                        Nachlass / Rabatt
+                      </label>
+                      <div className="inline-flex rounded-lg bg-slate-100 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setDiscountMode('percent')}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                            discountMode === 'percent'
+                              ? 'bg-white text-[#3138A0] shadow-2xs'
+                              : 'text-slate-600'
+                          }`}
+                        >
+                          Prozent (%)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDiscountMode('euro')}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                            discountMode === 'euro'
+                              ? 'bg-white text-[#3138A0] shadow-2xs'
+                              : 'text-slate-600'
+                          }`}
+                        >
+                          Betrag (€)
+                        </button>
+                      </div>
                     </div>
+
+                    {discountMode === 'percent' ? (
+                      <div className="grid grid-cols-5 gap-1.5">
+                        {[0, 3, 5, 10, 15].map((pct) => {
+                          const active = discountPercent === pct;
+                          return (
+                            <button
+                              key={pct}
+                              type="button"
+                              onClick={() => setDiscountPercent(pct)}
+                              className={`h-8.5 rounded-xl border text-[11px] font-semibold transition-colors ${
+                                active
+                                  ? 'bg-[#3138A0] border-[#3138A0] text-white'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {pct === 0 ? 'Kein' : `−${pct} %`}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-12 gap-2">
+                        <div className="col-span-5">
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            value={discountEuroStr}
+                            onChange={(e) => setDiscountEuroStr(e.target.value)}
+                            placeholder="Rabatt in € (z.B. 20)"
+                            className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-[#B4470B]"
+                          />
+                        </div>
+                        <div className="col-span-7">
+                          <input
+                            type="text"
+                            value={discountLabelStr}
+                            onChange={(e) => setDiscountLabelStr(e.target.value)}
+                            placeholder="Text auf Rechnung (z.B. Sondernachlass)"
+                            className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-900"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Detaillierte Anfahrtszeit / Kilometer */}
@@ -2457,7 +3842,7 @@ export const RechnungModal: React.FC = () => {
                           value={travelHoursStr}
                           onChange={(e) => setTravelHoursStr(e.target.value)}
                           placeholder="z.B. 0,5"
-                          className="w-full h-9.5 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900"
+                          className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900"
                         />
                       </div>
                       <div>
@@ -2470,7 +3855,7 @@ export const RechnungModal: React.FC = () => {
                           value={travelRateStr}
                           onChange={(e) => setTravelRateStr(e.target.value)}
                           placeholder="50,00"
-                          className="w-full h-9.5 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900"
+                          className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900"
                         />
                       </div>
                     </div>
@@ -2486,7 +3871,7 @@ export const RechnungModal: React.FC = () => {
                           value={travelKmStr}
                           onChange={(e) => setTravelKmStr(e.target.value)}
                           placeholder="z.B. 35"
-                          className="w-full h-9.5 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900"
+                          className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900"
                         />
                       </div>
                       <div>
@@ -2499,13 +3884,210 @@ export const RechnungModal: React.FC = () => {
                           value={travelKmRateStr}
                           onChange={(e) => setTravelKmRateStr(e.target.value)}
                           placeholder="0,60"
-                          className="w-full h-9.5 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900"
+                          className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900"
                         />
                       </div>
                     </div>
                   </div>
                 </div>
               </CollapsibleCard>
+
+              {/* BAUKASTEN 4: SPEZIALFÄLLE & ALLE BELEGOPTIONEN FREI GESTALTBAR */}
+              <div ref={specialSectionRef}>
+                <CollapsibleCard
+                  title="Spezialfälle: Empfänger, Belegkopf & Steuer"
+                  subtitle="Adresse, z.Hd./Objekt, Referenz-Nr., Fälligkeit & Steuerhinweis frei anpassen"
+                  icon={<Sliders size={15} />}
+                  iconBgClassName="bg-amber-50 text-[#B4470B] border-amber-100"
+                  open={specialOptionsOpen}
+                  onToggle={() => setSpecialOptionsOpen((p) => !p)}
+                >
+                  <div className="space-y-3 text-xs">
+                    {/* Empfängername & Adressfenster nur für diese Rechnung überschreiben */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-bold text-slate-700">
+                          Empfänger & Anschrift auf Beleg (für Spezialfälle)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => syncRecipientFieldsFromCustomer(selectedCustomerId)}
+                          className="text-[10px] font-bold text-[#3138A0] hover:underline"
+                        >
+                          Aus Kundenstamm laden
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2">
+                        <div>
+                          <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">
+                            Empfängername / Firma auf Rechnung
+                          </label>
+                          <input
+                            type="text"
+                            value={customRecipientName}
+                            onChange={(e) => setCustomRecipientName(e.target.value)}
+                            placeholder={selectedCustomer?.name || 'Name / Firma'}
+                            className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">
+                            Adress-Zusatzzeile (z.B. z.Hd., Hausverwaltung, Objektname)
+                          </label>
+                          <input
+                            type="text"
+                            value={customRecipientAddition}
+                            onChange={(e) => setCustomRecipientAddition(e.target.value)}
+                            placeholder="z.B. z.Hd. Herrn Mag. Huber / Objekt Hauptplatz 4"
+                            className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-900"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-12 gap-2">
+                        <div className="col-span-6">
+                          <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">
+                            Straße & Haus-Nr.
+                          </label>
+                          <input
+                            type="text"
+                            value={customRecipientStreet}
+                            onChange={(e) => setCustomRecipientStreet(e.target.value)}
+                            placeholder="Straße..."
+                            className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-900"
+                          />
+                        </div>
+                        <div className="col-span-2">
+                          <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">
+                            PLZ
+                          </label>
+                          <input
+                            type="text"
+                            value={customRecipientZip}
+                            onChange={(e) => setCustomRecipientZip(e.target.value)}
+                            placeholder="9560"
+                            className="w-full h-9 px-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900"
+                          />
+                        </div>
+                        <div className="col-span-4">
+                          <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">
+                            Ort
+                          </label>
+                          <input
+                            type="text"
+                            value={customRecipientCity}
+                            onChange={(e) => setCustomRecipientCity(e.target.value)}
+                            placeholder="Feldkirchen"
+                            className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-900"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Referenz / Projekt / Bestell-Nr., Ansprechpartner, Land & Exaktes Fälligkeitsdatum */}
+                    <div className="pt-2 border-t border-slate-200/70 grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">
+                          Referenz / Objekt / Bestell-Nr.
+                        </label>
+                        <input
+                          type="text"
+                          value={customReferenceText}
+                          onChange={(e) => setCustomReferenceText(e.target.value)}
+                          placeholder="z.B. Auftrag #42 / Objekt Süd"
+                          className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">
+                          Exaktes Fälligkeitsdatum
+                        </label>
+                        <div className="relative">
+                          <input
+                            type="date"
+                            value={dueIso}
+                            onChange={(e) => setCustomDueDateIso(e.target.value)}
+                            className="w-full h-9 px-2 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-900"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">
+                          Ihr Ansprechpartner
+                        </label>
+                        <input
+                          type="text"
+                          value={customContactPerson}
+                          onChange={(e) => setCustomContactPerson(e.target.value)}
+                          placeholder={ISSUER_CONTACT_PERSON}
+                          className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-semibold text-slate-500 block mb-0.5">
+                          Land im Adressfeld
+                        </label>
+                        <input
+                          type="text"
+                          value={customRecipientCountry}
+                          onChange={(e) => setCustomRecipientCountry(e.target.value)}
+                          placeholder="Österreich"
+                          className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-900"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Steuerhinweis-Textbaustein (§ 6 UStG, Reverse Charge § 19 UStG, oder Frei) */}
+                    <div className="pt-2 border-t border-slate-200/70 space-y-1.5">
+                      <label className="text-[11px] font-bold text-slate-700 block">
+                        Steuerhinweis im Summenblock
+                      </label>
+                      <div className="flex flex-wrap gap-1">
+                        {TAX_NOTE_TEMPLATES.map((tpl) => {
+                          const active = customTaxNoteText === tpl.text;
+                          return (
+                            <button
+                              key={tpl.key}
+                              type="button"
+                              onClick={() => setCustomTaxNoteText(tpl.text)}
+                              className={`px-2 py-1 rounded-lg border text-[10px] font-semibold transition-colors ${
+                                active
+                                  ? 'bg-[#3138A0] border-[#3138A0] text-white'
+                                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {tpl.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {customTaxNoteText !== 'KEINE' && (
+                        <input
+                          type="text"
+                          value={customTaxNoteText}
+                          onChange={(e) => setCustomTaxNoteText(e.target.value)}
+                          placeholder={TAX_EXEMPTION_CLAUSE}
+                          className="w-full h-9 px-2.5 bg-white border border-slate-200 rounded-xl text-xs text-slate-900"
+                        />
+                      )}
+                    </div>
+
+                    {/* Grußformel & Unterzeichner */}
+                    <div className="pt-2 border-t border-slate-200/70 space-y-1">
+                      <label className="text-[11px] font-bold text-slate-700 block">
+                        Grußformel & Unterzeichner
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={customFooterGreetingText}
+                        onChange={(e) => setCustomFooterGreetingText(e.target.value)}
+                        className="w-full p-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-900 resize-none"
+                      />
+                    </div>
+                  </div>
+                </CollapsibleCard>
+              </div>
             </div>
           </div>
         )}
@@ -2524,21 +4106,23 @@ export const RechnungModal: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => handleCreateInvoice(false)}
+              onClick={() => handleCreateOrSaveInvoice(false)}
               disabled={!canIssue}
               className="px-3 h-12 bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-50 text-slate-800 font-semibold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-all shrink-0"
             >
               <Receipt size={15} className="text-[#3138A0]" />
-              <span>Ausstellen</span>
+              <span>{isEditingExistingInvoice ? 'Speichern' : 'Ausstellen'}</span>
             </button>
             <button
               type="button"
-              onClick={() => handleCreateInvoice(true)}
+              onClick={() => handleCreateOrSaveInvoice(true)}
               disabled={!canIssue}
               className="flex-1 h-12 bg-[#3138A0] hover:bg-[#272d82] disabled:opacity-50 active:scale-98 text-white font-semibold rounded-xl text-xs transition-all shadow-xs flex items-center justify-center gap-1.5"
             >
               <Mail size={15} />
-              <span>Ausstellen & Senden</span>
+              <span>
+                {isEditingExistingInvoice ? 'Speichern & Senden' : 'Ausstellen & Senden'}
+              </span>
             </button>
           </div>
         )}
